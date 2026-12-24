@@ -626,6 +626,19 @@ class _BITMAPINFO(ctypes.Structure):
 
 
 _DPI_INITIALIZED = False
+_DPI_MODE = "per_monitor_v2"
+
+
+def set_windows_dpi_mode(mode: str) -> str:
+    """Configure Windows DPI awareness mode (`per_monitor_v2` | `system` | `auto`)."""
+    global _DPI_MODE, _DPI_INITIALIZED
+    normalized = (mode or "per_monitor_v2").strip().lower()
+    if normalized not in ("per_monitor_v2", "system", "auto"):
+        normalized = "per_monitor_v2"
+    _DPI_MODE = normalized
+    _DPI_INITIALIZED = False
+    enable_windows_dpi_awareness()
+    return _DPI_MODE
 
 
 def enable_windows_dpi_awareness() -> None:
@@ -634,23 +647,131 @@ def enable_windows_dpi_awareness() -> None:
     if _DPI_INITIALIZED or sys.platform != "win32":
         return
     _DPI_INITIALIZED = True
-    try:
-        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
-        # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
-        if hasattr(user32, "SetProcessDpiAwarenessContext"):
-            if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4 & ((1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1))):
-                return
-    except Exception:
-        pass
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)  # type: ignore[attr-defined]
-        return
-    except Exception:
-        pass
+    if _DPI_MODE in ("per_monitor_v2", "auto"):
+        try:
+            user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+            # DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = (DPI_AWARENESS_CONTEXT)-4
+            if hasattr(user32, "SetProcessDpiAwarenessContext"):
+                if user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4 & ((1 << (ctypes.sizeof(ctypes.c_void_p) * 8)) - 1))):
+                    return
+        except Exception:
+            pass
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)  # type: ignore[attr-defined]
+            return
+        except Exception:
+            pass
     try:
         ctypes.windll.user32.SetProcessDPIAware()  # type: ignore[attr-defined]
     except Exception:
         pass
+
+
+def get_windows_dpi_scale(hwnd: int | None = None) -> float:
+    """Return active Windows DPI scale factor (e.g. 1.0, 1.25, 1.5, 2.0)."""
+    if sys.platform != "win32":
+        return 1.0
+    enable_windows_dpi_awareness()
+    try:
+        user32 = ctypes.windll.user32  # type: ignore[attr-defined]
+        dpi = 0
+        if hwnd and hasattr(user32, "GetDpiForWindow"):
+            dpi = int(user32.GetDpiForWindow(ctypes.c_void_p(int(hwnd))) or 0)
+        if dpi <= 0 and hasattr(user32, "GetDpiForSystem"):
+            dpi = int(user32.GetDpiForSystem() or 0)
+        if dpi > 40:
+            return round(max(1.0, min(4.0, dpi / 96.0)), 2)
+    except Exception:
+        pass
+    return 1.0
+
+
+def get_windows_monitors() -> list[dict[str, Any]]:
+    """Return physical monitor geometries on Windows for multi-monitor & high-DPI alignment."""
+    enable_windows_dpi_awareness()
+    dpi_scale = get_windows_dpi_scale(None)
+    try:
+        import mss  # type: ignore[import-not-found]
+
+        mss_ctor = getattr(mss, "MSS", mss.mss)
+        with mss_ctor() as sct:
+            mons: list[dict[str, Any]] = []
+            for idx, mon in enumerate(sct.monitors[1:], start=1):
+                left = int(mon.get("left", 0))
+                top = int(mon.get("top", 0))
+                width = int(mon.get("width", 0))
+                height = int(mon.get("height", 0))
+                mons.append(
+                    {
+                        "index": idx,
+                        "left": left,
+                        "top": top,
+                        "width": width,
+                        "height": height,
+                        "isPrimary": left == 0 and top == 0,
+                        "dpiScale": dpi_scale,
+                    }
+                )
+            if mons:
+                return mons
+    except Exception:
+        pass
+    ox, oy, pw, ph = get_windows_primary_bounds()
+    return [
+        {
+            "index": 1,
+            "left": ox,
+            "top": oy,
+            "width": pw,
+            "height": ph,
+            "isPrimary": True,
+            "dpiScale": dpi_scale,
+        }
+    ]
+
+
+def get_windows_active_window_context(*, include_monitors: bool = True) -> dict[str, Any]:
+    """Inspect active foreground window, executable name, DPI scale, and virtual display bounds."""
+    pbounds = get_windows_primary_bounds()
+    vbounds = get_windows_virtual_bounds()
+    ctx: dict[str, Any] = {
+        "activeApp": "",
+        "windowTitle": "",
+        "pid": 0,
+        "dpiMode": _DPI_MODE,
+        "dpiScale": get_windows_dpi_scale(None),
+        "primaryBounds": list(pbounds),
+        "virtualBounds": list(vbounds),
+        "monitors": get_windows_monitors() if include_monitors else [],
+    }
+    if sys.platform != "win32":
+        return ctx
+    try:
+        _, _, user32, _, _ = _get_uipi_dlls()
+        if user32 is None or not hasattr(user32, "GetForegroundWindow"):
+            return ctx
+        hwnd = int(user32.GetForegroundWindow() or 0)
+        if not hwnd:
+            return ctx
+        ctx["dpiScale"] = get_windows_dpi_scale(hwnd)
+        if hasattr(user32, "GetWindowTextW"):
+            buf = ctypes.create_unicode_buffer(256)
+            if user32.GetWindowTextW(hwnd, buf, 256) > 0:
+                ctx["windowTitle"] = buf.value.strip()
+        if hasattr(user32, "GetWindowThreadProcessId"):
+            pid_val = ctypes.c_uint32(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid_val))
+            pid = int(pid_val.value)
+            ctx["pid"] = pid
+            if pid > 0:
+                _, _, _, exe_name = get_process_integrity_info(pid)
+                if exe_name:
+                    ctx["activeApp"] = exe_name
+        if not ctx["activeApp"] and ctx["windowTitle"]:
+            ctx["activeApp"] = ctx["windowTitle"][:64]
+    except Exception:
+        pass
+    return ctx
 
 
 def get_windows_primary_bounds() -> tuple[int, int, int, int]:
@@ -724,8 +845,15 @@ def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq:
     try:
         import mss  # type: ignore[import-not-found]
 
-        with mss.mss() as sct:
-            mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
+        mss_ctor = getattr(mss, "MSS", mss.mss)
+        with mss_ctor() as sct:
+            if len(sct.monitors) > 1:
+                mon = next(
+                    (m for m in sct.monitors[1:] if int(m.get("left", 0)) == 0 and int(m.get("top", 0)) == 0),
+                    sct.monitors[1],
+                )
+            else:
+                mon = sct.monitors[0]
             raw = sct.grab(mon)
             rgb = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
     except Exception:

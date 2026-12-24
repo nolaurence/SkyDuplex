@@ -1,0 +1,279 @@
+import { app, dialog, ipcMain, nativeTheme, session, shell, Tray } from "electron";
+import fs from "node:fs";
+import http from "node:http";
+import path from "node:path";
+import { DEFAULT_APP_SETTINGS, type AppSettings, type ConfirmRequestMessage } from "../shared/protocol";
+import { registerGlobalHotkeys, unregisterGlobalHotkeys } from "./hotkeys";
+import { SidecarManager } from "./sidecar";
+import { setupTray } from "./tray";
+import { resolvePreloadPath, WindowManager } from "./windows";
+
+const MIME_TYPES: Record<string, string> = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "application/javascript; charset=utf-8",
+  ".css": "text/css; charset=utf-8",
+  ".json": "application/json; charset=utf-8",
+  ".svg": "image/svg+xml",
+  ".png": "image/png",
+  ".woff2": "font/woff2",
+};
+
+function startStaticRendererServer(distDir: string): Promise<{ server: http.Server; origin: string }> {
+  return new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      const reqPath = (req.url || "/").split("?")[0];
+      const safeRel = path.normalize(reqPath === "/" ? "/index.html" : reqPath).replace(/^(\.\.(\/|\\|$))+/, "");
+      let filePath = path.join(distDir, safeRel);
+      if (!fs.existsSync(filePath) || fs.statSync(filePath).isDirectory()) {
+        filePath = path.join(distDir, "index.html");
+      }
+      const ext = path.extname(filePath).toLowerCase();
+      try {
+        const content = fs.readFileSync(filePath);
+        res.writeHead(200, {
+          "Content-Type": MIME_TYPES[ext] || "application/octet-stream",
+          "Content-Length": content.length,
+        });
+        res.end(content);
+      } catch {
+        res.writeHead(404);
+        res.end("Not Found");
+      }
+    });
+    server.on("error", reject);
+    server.listen(0, "127.0.0.1", () => {
+      const addr = server.address();
+      if (!addr || typeof addr === "string") {
+        reject(new Error("无法绑定本地静态资源端口"));
+        return;
+      }
+      resolve({ server, origin: `http://127.0.0.1:${addr.port}` });
+    });
+  });
+}
+
+function settingsFilePath(): string {
+  return path.join(app.getPath("userData"), "settings.json");
+}
+
+function loadSettings(): AppSettings {
+  try {
+    const fp = settingsFilePath();
+    if (fs.existsSync(fp)) {
+      const parsed = JSON.parse(fs.readFileSync(fp, "utf-8")) as Partial<AppSettings>;
+      const merged = { ...DEFAULT_APP_SETTINGS, ...parsed };
+      // 自动迁移旧版失效的 `/backend` 地址到 Sidecar 本地全双工桥接 `/v1/local-omni/ws`
+      if (merged.localOmniEndpoint && /127\.0\.0\.1:8795\/backend\/?$/i.test(merged.localOmniEndpoint.trim())) {
+        merged.localOmniEndpoint = DEFAULT_APP_SETTINGS.localOmniEndpoint;
+      }
+      return merged;
+    }
+  } catch {
+    // ignore corrupt settings
+  }
+  return { ...DEFAULT_APP_SETTINGS };
+}
+
+function persistSettings(settings: AppSettings): void {
+  const fp = settingsFilePath();
+  fs.mkdirSync(path.dirname(fp), { recursive: true });
+  fs.writeFileSync(fp, JSON.stringify(settings, null, 2), "utf-8");
+}
+
+let currentSettings: AppSettings = DEFAULT_APP_SETTINGS;
+let activeConfirmId: string | null = null;
+let sidecar: SidecarManager | null = null;
+let windows: WindowManager | null = null;
+let tray: Tray | null = null;
+let staticServer: http.Server | null = null;
+
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+} else {
+  app.on("second-instance", () => {
+    windows?.createFloatingBar();
+  });
+
+  app.whenReady().then(async () => {
+    currentSettings = loadSettings();
+
+    // Auto-grant microphone permission inside our own trusted local origin for Chromium AEC
+    session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
+      if (permission === "media") {
+        callback(true);
+      } else {
+        callback(false);
+      }
+    });
+
+    const devServerUrl = process.env.VITE_DEV_SERVER_URL;
+    let basePageUrl = devServerUrl || "";
+    const allowedOrigins = ["http://127.0.0.1:5173", "http://localhost:5173"];
+
+    if (!basePageUrl) {
+      const distRenderer = path.resolve(__dirname, "../../renderer");
+      const started = await startStaticRendererServer(distRenderer);
+      staticServer = started.server;
+      basePageUrl = started.origin;
+      allowedOrigins.push(started.origin);
+    }
+
+    const repoRoot = app.isPackaged
+      ? path.join(process.resourcesPath, "backend")
+      : path.resolve(__dirname, "../../../..");
+    sidecar = new SidecarManager({ port: 8790, repoRoot, allowedOrigins });
+    windows = new WindowManager({
+      preloadPath: resolvePreloadPath(),
+      basePageUrl,
+    });
+
+    sidecar.onStatusChange((st) => {
+      windows?.broadcast("sidecar:status", st);
+    });
+
+    nativeTheme.on("updated", () => {
+      windows?.syncThemeOverlay();
+      windows?.broadcast("theme:changed", nativeTheme.shouldUseDarkColors ? "dark" : "light");
+    });
+
+    // IPC handlers
+    ipcMain.handle("theme:get", () => (nativeTheme.shouldUseDarkColors ? "dark" : "light"));
+    ipcMain.handle("settings:get", () => currentSettings);
+    ipcMain.handle("settings:save", (_ev, partial: Partial<AppSettings>) => {
+      currentSettings = { ...currentSettings, ...partial };
+      persistSettings(currentSettings);
+      registerHotkeys();
+      windows?.broadcast("settings:changed", currentSettings);
+      return currentSettings;
+    });
+    ipcMain.handle("sidecar:status", () => sidecar?.getStatus());
+    ipcMain.handle("sidecar:restart", async () => (sidecar ? sidecar.restart() : null));
+    ipcMain.handle("window:open-settings", () => {
+      windows?.openSettings();
+    });
+    ipcMain.handle("shell:open-external", async (_ev, url: string) => {
+      if (typeof url === "string" && /^https?:\/\//i.test(url)) {
+        await shell.openExternal(url);
+      }
+    });
+    ipcMain.handle("dialog:pick-directory", async (_ev, defaultPath?: string) => {
+      const parentWin = windows?.settingsWindow && !windows.settingsWindow.isDestroyed()
+        ? windows.settingsWindow
+        : undefined;
+      const opts: Electron.OpenDialogOptions = {
+        title: "选择本地模型存储目录",
+        properties: ["openDirectory", "createDirectory"],
+        ...(defaultPath && fs.existsSync(defaultPath) ? { defaultPath } : {}),
+      };
+      const res = parentWin
+        ? await dialog.showOpenDialog(parentWin, opts)
+        : await dialog.showOpenDialog(opts);
+      if (res.canceled || !res.filePaths.length) {
+        return null;
+      }
+      return res.filePaths[0];
+    });
+    ipcMain.handle("dialog:pick-gguf", async (_ev, defaultPath?: string) => {
+      const parentWin = windows?.settingsWindow && !windows.settingsWindow.isDestroyed()
+        ? windows.settingsWindow
+        : undefined;
+      const opts: Electron.OpenDialogOptions = {
+        title: "选择本地 GGUF 模型权重文件（可多选主权重与 mmproj）",
+        properties: ["openFile", "multiSelections"],
+        filters: [{ name: "GGUF 量化模型", extensions: ["gguf"] }],
+        ...(defaultPath && fs.existsSync(defaultPath) ? { defaultPath } : {}),
+      };
+      const res = parentWin
+        ? await dialog.showOpenDialog(parentWin, opts)
+        : await dialog.showOpenDialog(opts);
+      if (res.canceled || !res.filePaths.length) {
+        return [];
+      }
+      return res.filePaths;
+    });
+    ipcMain.handle("shell:open-path", async (_ev, dirPath: string) => {
+      if (typeof dirPath === "string" && dirPath.trim()) {
+        fs.mkdirSync(dirPath, { recursive: true });
+        await shell.openPath(dirPath);
+      }
+    });
+    ipcMain.on("overlay:cursor", (_ev, target) => {
+      windows?.overlayWindow?.webContents.send("overlay:cursor", target);
+    });
+    ipcMain.on("overlay:caption", (_ev, payload) => {
+      windows?.overlayWindow?.webContents.send("overlay:caption", payload);
+    });
+    ipcMain.handle("confirm:open", (_ev, req: ConfirmRequestMessage) => {
+      activeConfirmId = req.confirmId;
+      windows?.openConfirmDialog(req);
+    });
+    ipcMain.handle("confirm:decide", (_ev, data: { confirmId: string; approved: boolean }) => {
+      activeConfirmId = null;
+      windows?.closeConfirmDialog();
+      windows?.broadcast("confirm:decided", data);
+    });
+
+    const registerHotkeys = () => {
+      registerGlobalHotkeys({
+        wakeHotkey: currentSettings.wakeHotkey,
+        abortHotkey: currentSettings.abortHotkey,
+        onWakeToggle: () => {
+          windows?.createFloatingBar();
+          windows?.broadcast("hotkey:wake", null);
+        },
+        onEmergencyAbort: () => {
+          windows?.closeConfirmDialog();
+          activeConfirmId = null;
+          windows?.broadcast("hotkey:abort", null);
+        },
+        onConfirmApprove: () => {
+          if (activeConfirmId) {
+            const cid = activeConfirmId;
+            activeConfirmId = null;
+            windows?.closeConfirmDialog();
+            windows?.broadcast("confirm:decided", { confirmId: cid, approved: true });
+          }
+        },
+        onConfirmReject: () => {
+          if (activeConfirmId) {
+            const cid = activeConfirmId;
+            activeConfirmId = null;
+            windows?.closeConfirmDialog();
+            windows?.broadcast("confirm:decided", { confirmId: cid, approved: false });
+          }
+        },
+      });
+    };
+
+    registerHotkeys();
+
+    tray = setupTray({
+      onToggleBar: () => windows?.toggleFloatingBar(),
+      onOpenSettings: () => windows?.openSettings(),
+      onEmergencyAbort: () => windows?.broadcast("hotkey:abort", null),
+      onRestartSidecar: () => void sidecar?.restart(),
+      onQuit: () => app.quit(),
+    });
+
+    windows.createCursorOverlay();
+    windows.createFloatingBar();
+
+    // Start Python Sidecar asynchronously so UI renders immediately
+    void sidecar.start();
+  });
+
+  app.on("before-quit", async () => {
+    unregisterGlobalHotkeys();
+    tray?.destroy();
+    windows?.destroyAll();
+    staticServer?.close();
+    if (sidecar) {
+      await sidecar.stop();
+    }
+  });
+
+  app.on("window-all-closed", () => {
+    // Keep alive in Windows system tray
+  });
+}

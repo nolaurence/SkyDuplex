@@ -56,12 +56,16 @@ class ServerConfig:
 
 @dataclass
 class LLMConfig:
+    provider: str = "openai_compat"  # "openai_compat" | "agy_acp"
     dialect: str = "deepseek"  # OpenAI-compatible wire dialect ("deepseek" | "qwen4")
     base_url: str = "http://127.0.0.1:8000/v1"
     model: str = "your-vision-model"
     api_key_env: str = "SKYDIVE_API_TOKEN"
     api_key_value: str = ""
     api_key_cleared: bool = False
+    antigravity_model: str = "gemini-4-neon"
+    antigravity_effort: str = "medium"
+    acp_app_data_dir: str = "miniskydive-acp"
     fallback_base_url: str = ""
     fallback_model: str = ""
     fallback_api_key_value: str = ""
@@ -183,6 +187,11 @@ class AgentConfig:
     allow_slow_bash: bool = True
     slow_bash_timeout_s: float = 30.0
     slow_max_tool_rounds: int = 12
+    # Windows DPI & Sidecar safety/frame stream defaults
+    dpi_mode: str = "per_monitor_v2"
+    safety_confirm_enabled: bool = True
+    safety_confirm_timeout_s: float = 60.0
+    sidecar_frame_fps: float = 1.0
 
 
 @dataclass
@@ -256,6 +265,12 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.server.port = int(v)
     if v := os.environ.get("SKYDIVE_DS_DIALECT"):
         cfg.llm.dialect = v
+    if v := os.environ.get("SKYDIVE_LLM_PROVIDER"):
+        cfg.llm.provider = v.strip().lower()
+    if v := os.environ.get("SKYDIVE_ANTIGRAVITY_MODEL"):
+        cfg.llm.antigravity_model = v.strip()
+    if v := os.environ.get("SKYDIVE_DPI_MODE"):
+        cfg.agent.dpi_mode = v.strip().lower()
     if v := (os.environ.get("SKYDIVE_API_BASE_URL") or os.environ.get("SKYDIVE_DS_LLM_BASE_URL") or os.environ.get("OPENAI_BASE_URL")):
         cfg.llm.base_url = v.rstrip("/")
     if v := (os.environ.get("SKYDIVE_MODEL") or os.environ.get("SKYDIVE_DS_LLM_MODEL")):

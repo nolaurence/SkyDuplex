@@ -164,6 +164,35 @@ class LocalOriginGuard:
             return
         reason = self.check(scope)
         if reason is None:
+            if scope["type"] == "http":
+                headers_map: dict[str, str] = {}
+                for k, v in scope.get("headers") or ():
+                    headers_map.setdefault(k.decode("latin-1").lower(), v.decode("latin-1"))
+                origin = headers_map.get("origin")
+                if origin:
+                    cors_headers = [
+                        (b"access-control-allow-origin", origin.encode("latin-1")),
+                        (b"vary", b"Origin"),
+                        (b"access-control-allow-methods", b"GET, POST, PUT, DELETE, OPTIONS"),
+                        (b"access-control-allow-headers", b"Content-Type, Authorization, X-SkyDive-Session-Id"),
+                    ]
+                    if scope.get("method") == "OPTIONS":
+                        await send({"type": "http.response.start", "status": 204, "headers": cors_headers})
+                        await send({"type": "http.response.body", "body": b""})
+                        return
+
+                    async def _send_with_cors(message: dict[str, Any]) -> None:
+                        if message.get("type") == "http.response.start":
+                            existing = list(message.get("headers") or ())
+                            existing_keys = {k.lower() for k, _ in existing}
+                            for ck, cv in cors_headers:
+                                if ck not in existing_keys:
+                                    existing.append((ck, cv))
+                            message = {**message, "headers": existing}
+                        await send(message)
+
+                    await self.app(scope, receive, _send_with_cors)
+                    return
             await self.app(scope, receive, send)
             return
         self._log(scope, reason)

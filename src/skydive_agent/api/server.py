@@ -29,10 +29,15 @@ from starlette.websockets import WebSocket, WebSocketDisconnect
 
 from ..actions.android_executor import list_android_devices
 from ..actions.executor import check_platform_permissions, normalize_device_target
+from ..actions.windows_executor import get_windows_active_window_context, set_windows_dpi_mode
 from ..agent.runtime import SkyDiveRuntime
 from ..config import AppConfig, sanitize_ascii_field
 from ..context.history_store import HistoryStore
+from ..llm.antigravity_provider import AntigravityAuthManager
 from ..llm.realtime_bridge import resolve_realtime_provider
+from ..models.local_models import LocalModelManager
+from ..models.omni_bridge import LocalOmniDuplexBridge
+from ..sidecar.engine import SidecarSession
 from .console_ui import CONSOLE_HTML
 from .security import LocalOriginGuard
 from .skydive_session import SkydiveAppSession
@@ -165,6 +170,8 @@ def _is_loopback_request(req: Request) -> bool:
 def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None = None) -> Starlette:
     rt = runtime or SkyDiveRuntime(cfg)
     sessions = SessionManager(rt)
+    auth_manager = getattr(rt.llm, "auth", None) or AntigravityAuthManager()
+    model_manager = LocalModelManager()
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
@@ -173,6 +180,8 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         try:
             yield
         finally:
+            await auth_manager.aclose()
+            await model_manager.aclose()
             await sessions.aclose_all()
 
     async def _safe_prewarm(asr_obj: Any) -> None:
@@ -197,11 +206,22 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 "virtual_cursor": bool(rt.cfg.agent.virtual_cursor),
                 "realtime_provider": resolve_realtime_provider(rt.cfg.llm),
                 "llm": {
+                    "provider": rt.cfg.llm.provider,
                     "dialect": rt.cfg.llm.dialect,
                     "base_url": rt.cfg.llm.base_url,
                     "model": rt.cfg.llm.model,
+                    "antigravity_model": rt.cfg.llm.antigravity_model,
+                    "antigravity_effort": rt.cfg.llm.antigravity_effort,
+                    "acp_app_data_dir": rt.cfg.llm.acp_app_data_dir,
                     "has_api_key": bool(rt.cfg.llm.api_key()),
                     "realtime_provider": resolve_realtime_provider(rt.cfg.llm),
+                },
+                "agent": {
+                    "dpi_mode": rt.cfg.agent.dpi_mode,
+                    "safety_confirm_enabled": rt.cfg.agent.safety_confirm_enabled,
+                    "safety_confirm_timeout_s": rt.cfg.agent.safety_confirm_timeout_s,
+                    "dry_run": rt.cfg.agent.dry_run,
+                    "virtual_cursor": bool(rt.cfg.agent.virtual_cursor),
                 },
                 "asr": {
                     "mode": rt.cfg.asr.mode,
@@ -222,9 +242,12 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         asr_in = dict(body.get("asr")) if isinstance(body.get("asr"), dict) else {}
         # Support flat shorthand keys (`url`/`base_url`, `model`, `llm_api_key`/`token`/`api_key`, `asr_url`, `asr_model`, `asr_api_key`/`asr_token`)
         for src_k, dst_k in (
+            ("provider", "provider"),
             ("url", "base_url"),
             ("base_url", "base_url"),
             ("model", "model"),
+            ("antigravity_model", "antigravity_model"),
+            ("antigravity_effort", "antigravity_effort"),
             ("llm_api_key", "api_key"),
             ("llm_token", "api_key"),
             ("token", "api_key"),
@@ -276,6 +299,16 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                     r.cfg.agent.jpeg_quality = max(30, min(95, int(cap_in["jpeg_quality"])))
                 except (TypeError, ValueError):
                     pass
+            if isinstance(llm_in.get("provider"), str) and llm_in["provider"].strip():
+                r.cfg.llm.provider = llm_in["provider"].strip().lower()
+            if isinstance(llm_in.get("antigravity_model"), str) and llm_in["antigravity_model"].strip():
+                r.cfg.llm.antigravity_model = llm_in["antigravity_model"].strip()
+            if isinstance(llm_in.get("antigravity_effort"), str) and llm_in["antigravity_effort"].strip():
+                r.cfg.llm.antigravity_effort = llm_in["antigravity_effort"].strip().lower()
+            if isinstance(body.get("dpi_mode"), str) and body["dpi_mode"].strip():
+                r.cfg.agent.dpi_mode = set_windows_dpi_mode(body["dpi_mode"].strip())
+            if isinstance(body.get("safety_confirm_enabled"), bool):
+                r.cfg.agent.safety_confirm_enabled = body["safety_confirm_enabled"]
             if isinstance(llm_in.get("dialect"), str) and llm_in["dialect"].strip():
                 r.cfg.llm.dialect = llm_in["dialect"].strip()
             if isinstance(llm_in.get("base_url"), str) and _clean_ascii_field(llm_in["base_url"]):
@@ -481,6 +514,162 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         finally:
             sessions.unregister_app_session(session.session_id)
 
+    async def sidecar_ws(ws: WebSocket) -> None:
+        session = SidecarSession(ws, rt, model_manager=model_manager)
+        await session.run()
+
+    async def local_omni_ws(ws: WebSocket) -> None:
+        active = getattr(app.state, "omni_bridge_override", None) or model_manager.get_active_omni_server()
+        if active is None:
+            await ws.accept()
+            await ws.send_json(
+                {
+                    "type": "error",
+                    "message": "本地全双工引擎 llama-omni-server 尚未启动，请先在设置页启动 MiniCPM-o 4.5 (GGUF)。",
+                }
+            )
+            await ws.close(code=1011)
+            return
+        server_url, mdir, mid = active
+        bridge = LocalOmniDuplexBridge(
+            ws,
+            server_base_url=server_url,
+            model_dir=mdir,
+            model_id=mid,
+            http_client=getattr(app.state, "omni_http_client", None),
+        )
+        await bridge.run()
+
+    async def antigravity_auth_status(req: Request) -> JSONResponse:
+        refresh = req.query_params.get("refresh") in ("1", "true", "yes")
+        return JSONResponse(await auth_manager.check_status(refresh=refresh))
+
+    async def antigravity_auth_login(req: Request) -> JSONResponse:
+        try:
+            body = await req.json()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            body = {}
+        method_id = str(body.get("method_id") or body.get("methodId") or "oauth-personal").strip()
+        return JSONResponse(await auth_manager.start_login(method_id=method_id))
+
+    async def antigravity_auth_logout(_req: Request) -> JSONResponse:
+        return JSONResponse(await auth_manager.logout())
+
+    async def local_models_list(_req: Request) -> JSONResponse:
+        return JSONResponse(model_manager.list_models())
+
+    async def local_runtime_status(_req: Request) -> JSONResponse:
+        return JSONResponse(model_manager.runtime_mgr.status())
+
+    async def local_runtime_download(req: Request) -> JSONResponse:
+        try:
+            body = await req.json()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            body = {}
+        backend = str(body.get("backend") or "cuda").strip().lower()
+        target = str(body.get("target") or "llama_omni").strip().lower()
+        return JSONResponse(await model_manager.runtime_mgr.start_download(backend=backend, target=target))
+
+    async def local_runtime_cancel(_req: Request) -> JSONResponse:
+        return JSONResponse(await model_manager.runtime_mgr.cancel_download())
+
+    async def local_models_config(req: Request) -> JSONResponse:
+        try:
+            body = await req.json()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            body = {}
+        raw_root = body.get("models_root") or body.get("modelsRoot")
+        if not isinstance(raw_root, str) or not raw_root.strip():
+            return JSONResponse({"ok": False, "error": "缺少有效的 models_root 目录路径"}, status_code=400)
+        try:
+            listing = model_manager.set_models_root(raw_root)
+            return JSONResponse({"ok": True, **listing})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": f"无法设置模型目录：{exc}"}, status_code=400)
+
+    async def local_models_download(req: Request) -> JSONResponse:
+        model_id = req.path_params.get("model_id", "")
+        try:
+            body = await req.json()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            body = {}
+        custom_repo = body.get("custom_repo") or body.get("customRepo")
+        try:
+            res = await model_manager.start_download(
+                model_id,
+                source=str(body.get("source") or "modelscope"),
+                target_dir=body.get("target_dir") if isinstance(body.get("target_dir"), str) else None,
+                custom_repo=custom_repo if isinstance(custom_repo, str) else None,
+            )
+            return JSONResponse(res)
+        except ValueError as exc:
+            status_code = 404 if "Unknown local model id" in str(exc) else 400
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=status_code)
+
+    async def local_models_import(req: Request) -> JSONResponse:
+        model_id = req.path_params.get("model_id", "")
+        try:
+            body = await req.json()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            body = {}
+        raw_paths = body.get("file_paths") or body.get("filePaths")
+        if isinstance(raw_paths, list):
+            paths = [str(p) for p in raw_paths if isinstance(p, str) and p.strip()]
+        elif isinstance(body.get("file_path") or body.get("filePath"), str):
+            paths = [str(body.get("file_path") or body.get("filePath"))]
+        else:
+            paths = []
+        try:
+            res = await asyncio.to_thread(model_manager.import_local_gguf, model_id, paths)
+            return JSONResponse(res)
+        except KeyError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": f"导入本地 GGUF 失败：{exc}"}, status_code=500)
+
+    async def local_models_cancel(req: Request) -> JSONResponse:
+        model_id = req.path_params.get("model_id", "")
+        return JSONResponse(await model_manager.cancel_download(model_id))
+
+    async def local_models_delete(req: Request) -> JSONResponse:
+        model_id = req.path_params.get("model_id", "")
+        try:
+            return JSONResponse(await model_manager.delete_model(model_id))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
+
+    async def local_models_serve(req: Request) -> JSONResponse:
+        model_id = req.path_params.get("model_id", "")
+        try:
+            body = await req.json()
+            if not isinstance(body, dict):
+                body = {}
+        except Exception:
+            body = {}
+        try:
+            port = int(body["port"]) if body.get("port") is not None else None
+            return JSONResponse(await model_manager.start_server(model_id, port=port))
+        except ValueError as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=404)
+
+    async def local_models_stop(_req: Request) -> JSONResponse:
+        return JSONResponse(await model_manager.stop_server())
+
+    async def windows_display_context(_req: Request) -> JSONResponse:
+        return JSONResponse(get_windows_active_window_context())
+
     async def console_page(_req: Request) -> HTMLResponse:
         return HTMLResponse(CONSOLE_HTML)
 
@@ -611,8 +800,25 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             Route("/v1/input/text", input_text, methods=["POST"]),
             Route("/v1/input/audio", input_audio, methods=["POST"]),
             Route("/v1/control/stop", control_stop, methods=["POST"]),
+            Route("/v1/auth/antigravity/status", antigravity_auth_status, methods=["GET"]),
+            Route("/v1/auth/antigravity/login", antigravity_auth_login, methods=["POST"]),
+            Route("/v1/auth/antigravity/logout", antigravity_auth_logout, methods=["POST"]),
+            Route("/v1/models/local", local_models_list, methods=["GET"]),
+            Route("/v1/models/local/config", local_models_config, methods=["POST"]),
+            Route("/v1/models/runtime", local_runtime_status, methods=["GET"]),
+            Route("/v1/models/runtime/download", local_runtime_download, methods=["POST"]),
+            Route("/v1/models/runtime/cancel", local_runtime_cancel, methods=["POST"]),
+            Route("/v1/models/local/stop", local_models_stop, methods=["POST"]),
+            Route("/v1/models/local/{model_id}/download", local_models_download, methods=["POST"]),
+            Route("/v1/models/local/{model_id}/import", local_models_import, methods=["POST"]),
+            Route("/v1/models/local/{model_id}/cancel", local_models_cancel, methods=["POST"]),
+            Route("/v1/models/local/{model_id}/serve", local_models_serve, methods=["POST"]),
+            Route("/v1/models/local/{model_id}", local_models_delete, methods=["DELETE"]),
+            Route("/v1/windows/context", windows_display_context, methods=["GET"]),
             WebSocketRoute("/v1/stream", stream_ws),
             WebSocketRoute("/v1/session", skydive_session_ws),
+            WebSocketRoute("/v1/sidecar", sidecar_ws),
+            WebSocketRoute("/v1/local-omni/ws", local_omni_ws),
         ],
         lifespan=lifespan,
         # Must wrap every route (HTTP and WebSocket): rejects cross-site browser requests and
@@ -627,4 +833,6 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
     )
     app.state.runtime = rt
     app.state.sessions = sessions
+    app.state.auth_manager = auth_manager
+    app.state.model_manager = model_manager
     return app

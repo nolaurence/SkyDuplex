@@ -1,0 +1,83 @@
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  background: transparent;
+  overflow: hidden;
+  user-select: none;
+}
+
+.drag-region {
+  -webkit-app-region: drag;
+}
+
+.no-drag {
+  -webkit-app-region: no-drag;
+}
+
+/* Windows 11 原生 Mica 窗口内半透明卡片层（与 Win11 系统设置一致） */
+.mica-surface-dark .fui-Card {
+  background-color: rgba(255, 255, 255, 0.048) !important;
+  border: 1px solid rgba(255, 255, 255, 0.075) !important;
+  box-shadow: none !important;
+}
+
+.mica-surface-light .fui-Card {
+  background-color: rgba(255, 255, 255, 0.66) !important;
+  border: 1px solid rgba(0, 0, 0, 0.065) !important;
+  box-shadow: none !important;
+}
+
+.mica-titlebar {
+  height: 36px;
+  padding: 0 140px 0 16px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  box-sizing: border-box;
+}
+
+.win-settings-scroll {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  box-sizing: border-box;
+}
+
+/* Windows 11 风格细滚动条 */
+.win-settings-scroll::-webkit-scrollbar {
+  width: 8px;
+}
+
+.win-settings-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.win-settings-scroll::-webkit-scrollbar-thumb {
+  background: rgba(128, 128, 128, 0.35);
+  border-radius: 4px;
+}
+
+.win-settings-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(128, 128, 128, 0.55);
+}
+
+@keyframes cursorRipple {
+  0% {
+    transform: translate(-50%, -50%) scale(0.4);
+    opacity: 0.9;
+  }
+  100% {
+    transform: translate(-50%, -50%) scale(2.2);
+    opacity: 0;
+  }
+}
+
+.cursor-ripple {
+  animation: cursorRipple 0.65s ease-out forwards;
+}

@@ -1,0 +1,103 @@
+"""System 1 sub-100ms atomic fast-path router (no VLM round-trip needed)."""
+from __future__ import annotations
+
+import re
+
+from ..types import ActionCommand, ScreenFrame
+
+_SCROLL_DOWN_RE = re.compile(
+    r"^(?:请?(?:帮我)?(?:往|向)?下(?:滚|滚动|滑|滑动|翻)(?:一下|一点|一屏|一页)?|下一页|往下看|下翻|"
+    r"scroll\s+down|page\s+down)$",
+    re.IGNORECASE,
+)
+_SCROLL_UP_RE = re.compile(
+    r"^(?:请?(?:帮我)?(?:往|向)?上(?:滚|滚动|滑|滑动|翻)(?:一下|一点|一屏|一页)?|上一页|往上看|上翻|"
+    r"scroll\s+up|page\s+up)$",
+    re.IGNORECASE,
+)
+_SCROLL_LEFT_RE = re.compile(
+    r"^(?:请?(?:帮我)?(?:往|向)?左(?:滚|滚动|滑|滑动)(?:一下|一点)?|scroll\s+left)$",
+    re.IGNORECASE,
+)
+_SCROLL_RIGHT_RE = re.compile(
+    r"^(?:请?(?:帮我)?(?:往|向)?右(?:滚|滚动|滑|滑动)(?:一下|一点)?|scroll\s+right)$",
+    re.IGNORECASE,
+)
+_ENTER_RE = re.compile(r"^(?:按?回车|回车一下|press\s+enter|enter)$", re.IGNORECASE)
+_UNDO_RE = re.compile(r"^(?:撤回|撤销|撤销一下|undo|ctrl\+z)$", re.IGNORECASE)
+_REDO_RE = re.compile(r"^(?:重做|恢复撤销|redo|ctrl\+y)$", re.IGNORECASE)
+_COPY_RE = re.compile(r"^(?:复制|拷贝|copy|ctrl\+c)$", re.IGNORECASE)
+_PASTE_RE = re.compile(r"^(?:粘贴|paste|ctrl\+v)$", re.IGNORECASE)
+_SELECT_ALL_RE = re.compile(r"^(?:全选|select\s+all|ctrl\+a)$", re.IGNORECASE)
+_SAVE_RE = re.compile(r"^(?:保存|保存一下|save|ctrl\+s)$", re.IGNORECASE)
+_PAUSE_PLAY_RE = re.compile(
+    r"^(?:暂停|暂停播放|继续播放|播放|暂停一下|pause|play|play\s*pause)$",
+    re.IGNORECASE,
+)
+_MUTE_RE = re.compile(r"^(?:静音|取消静音|mute|unmute)$", re.IGNORECASE)
+_VOL_UP_RE = re.compile(r"^(?:调大音量|音量大一点|大声一点|volume\s+up)$", re.IGNORECASE)
+_VOL_DOWN_RE = re.compile(r"^(?:调小音量|音量小一点|小声一点|volume\s+down)$", re.IGNORECASE)
+_SWITCH_WINDOW_RE = re.compile(
+    r"^(?:切窗口|切换窗口|切一下窗口|上一个窗口|换个窗口|switch\s+window|alt\+tab)$",
+    re.IGNORECASE,
+)
+_REFRESH_RE = re.compile(r"^(?:刷新|刷新页面|refresh|reload|f5)$", re.IGNORECASE)
+_BACK_RE = re.compile(r"^(?:后退|返回上一页|返回|go\s+back)$", re.IGNORECASE)
+_ESC_RE = re.compile(r"^(?:按?\s*esc|退出全屏|escape)$", re.IGNORECASE)
+
+
+def match_fast_path_commands(
+    text: str,
+    *,
+    frame: ScreenFrame | None = None,
+) -> list[ActionCommand] | None:
+    """Match unambiguous atomic desktop commands for System 1 instant execution.
+
+    Returns a list of `ActionCommand`s if matched, or `None` to escalate to System 2 VLM.
+    """
+    cleaned = re.sub(r"[。，！？,.!?~～]+$", "", (text or "").strip()).strip()
+    if not cleaned:
+        return None
+
+    cx = (frame.width // 2) if (frame and frame.width > 0) else 640
+    cy = (frame.height // 2) if (frame and frame.height > 0) else 360
+
+    if _SCROLL_DOWN_RE.fullmatch(cleaned):
+        return [ActionCommand(verb="scroll", args={"x": cx, "y": cy, "dx": 0, "dy": 420}, raw=f"scroll {cx} {cy} 0 420")]
+    if _SCROLL_UP_RE.fullmatch(cleaned):
+        return [ActionCommand(verb="scroll", args={"x": cx, "y": cy, "dx": 0, "dy": -420}, raw=f"scroll {cx} {cy} 0 -420")]
+    if _SCROLL_LEFT_RE.fullmatch(cleaned):
+        return [ActionCommand(verb="scroll", args={"x": cx, "y": cy, "dx": -360, "dy": 0}, raw=f"scroll {cx} {cy} -360 0")]
+    if _SCROLL_RIGHT_RE.fullmatch(cleaned):
+        return [ActionCommand(verb="scroll", args={"x": cx, "y": cy, "dx": 360, "dy": 0}, raw=f"scroll {cx} {cy} 360 0")]
+    if _ENTER_RE.fullmatch(cleaned):
+        return [ActionCommand(verb="press", args={"keys": ["enter"]}, raw="press enter")]
+    if _UNDO_RE.fullmatch(cleaned):
+        return [ActionCommand(verb="hotkey", args={"keys": ["ctrl", "z"]}, raw="hotkey ctrl+z")]
+    if _REDO_RE.fullmatch(cleaned):
+        return [ActionCommand(verb="hotkey", args={"keys": ["ctrl", "y"]}, raw="hotkey ctrl+y")]
+    if _COPY_RE.fullmatch(cleaned):
+        return [ActionCommand(verb="hotkey", args={"keys": ["ctrl", "c"]}, raw="hotkey ctrl+c")]
+    if _PASTE_RE.fullmatch(cleaned):
+        return [ActionCommand(verb="hotkey", args={"keys": ["ctrl", "v"]}, raw="hotkey ctrl+v")]
+    if _SELECT_ALL_RE.fullmatch(cleaned):
+        return [ActionCommand(verb="hotkey", args={"keys": ["ctrl", "a"]}, raw="hotkey ctrl+a")]
+    if _SAVE_RE.fullmatch(cleaned):
+        return [ActionCommand(verb="hotkey", args={"keys": ["ctrl", "s"]}, raw="hotkey ctrl+s")]
+    if _PAUSE_PLAY_RE.fullmatch(cleaned):
+        return [ActionCommand(verb="press", args={"keys": ["play_pause"]}, raw="press play_pause")]
+    if _MUTE_RE.fullmatch(cleaned):
+        return [ActionCommand(verb="press", args={"keys": ["volume_mute"]}, raw="press volume_mute")]
+    if _VOL_UP_RE.fullmatch(cleaned):
+        return [ActionCommand(verb="press", args={"keys": ["volume_up"]}, raw="press volume_up")]
+    if _VOL_DOWN_RE.fullmatch(cleaned):
+        return [ActionCommand(verb="press", args={"keys": ["volume_down"]}, raw="press volume_down")]
+    if _SWITCH_WINDOW_RE.fullmatch(cleaned):
+        return [ActionCommand(verb="hotkey", args={"keys": ["alt", "tab"]}, raw="hotkey alt+tab")]
+    if _REFRESH_RE.fullmatch(cleaned):
+        return [ActionCommand(verb="hotkey", args={"keys": ["ctrl", "r"]}, raw="hotkey ctrl+r")]
+    if _BACK_RE.fullmatch(cleaned):
+        return [ActionCommand(verb="hotkey", args={"keys": ["alt", "left"]}, raw="hotkey alt+left")]
+    if _ESC_RE.fullmatch(cleaned):
+        return [ActionCommand(verb="press", args={"keys": ["esc"]}, raw="press esc")]
+    return None

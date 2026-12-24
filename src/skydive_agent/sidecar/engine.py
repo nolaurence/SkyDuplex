@@ -1,0 +1,610 @@
+"""Sidecar Local WebSocket Engine (`/v1/sidecar`) implementing the Electron <-> Python protocol.
+
+Strictly enforces single-ownership of OS perception and input injection inside Python:
+  - Electron -> Python:
+      `user_intent`      : { id, text, mode?: "fast" | "auto", timestamp }
+      `steer`            : { taskId, feedback, timestamp }
+      `abort`            : { taskId?, reason }
+      `confirm_response` : { confirmId, approved: boolean }
+      `session_config`   : { vlmEndpoint?, model?, apiKey?, provider?, dpiMode?, ... }
+      `ping`             : { timestamp? }
+  - Python -> Electron:
+      `status`           : { state, summary, activeApp?, taskId?, timestamp }
+      `cursor_target`    : { x, y, nx, ny, action, label?, timestamp }
+      `confirm_request`  : { confirmId, taskId?, action, description, riskLevel, target?, timestamp }
+      `task_event`       : { taskId, event: "started"|"step_done"|"completed"|"aborted"|"failed", message, timestamp }
+      `screen_frame`     : { seq, width, height, mimeType, data, changeRatio, activeApp?, timestamp }
+      `model_download_progress` : forwarded live from LocalModelManager
+"""
+from __future__ import annotations
+
+import asyncio
+import base64
+import copy
+import json
+import sys
+import time
+import uuid
+from typing import Any
+
+from starlette.websockets import WebSocket, WebSocketDisconnect
+
+from ..actions.executor import (
+    ActionExecutor,
+    DryRunExecutor,
+    capture_platform_screen,
+    make_platform_executor,
+    normalize_device_target,
+)
+from ..actions.windows_executor import (
+    get_windows_active_window_context,
+    get_windows_primary_bounds,
+    set_windows_dpi_mode,
+)
+from ..agent.runtime import SkyDiveRuntime
+from ..config import sanitize_ascii_field
+from ..context.history_store import HistoryStore
+from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
+from .fast_path import match_fast_path_commands
+from .safety import ApprovalGate, assess_action_risk, assess_intent_risk
+
+
+def _now_ms() -> int:
+    return int(time.time() * 1000)
+
+
+def _cursor_action_kind(verb: str) -> str:
+    v = verb.lower()
+    if v in ("click", "double_click", "right_click", "drag", "mouse_down", "mouse_up"):
+        return "click"
+    if v == "scroll":
+        return "scroll"
+    if v in ("type", "press", "hotkey"):
+        return "type"
+    return "move"
+
+
+class _SidecarGuardedExecutor:
+    """Wraps the platform OS executor with safety approval gating and virtual cursor telemetry."""
+
+    def __init__(self, session: "SidecarSession", inner: ActionExecutor) -> None:
+        self._session = session
+        self.inner = inner
+
+    async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None) -> ActionResult:
+        verb = cmd.verb.lower()
+        goal = self._session.current_goal or ""
+        active_app = self._session.active_app
+
+        # 1. Safety guardrail check
+        if self._session.runtime.cfg.agent.safety_confirm_enabled:
+            risk = assess_action_risk(cmd, goal=goal, active_app=active_app)
+            if risk.requires_confirm and not self._session.is_task_preapproved(self._session.current_task_id):
+                await self._session.push_status(
+                    "waiting_confirm",
+                    f"等待用户确认高危操作：{risk.description}",
+                )
+                approved, reason = await self._session.approval_gate.request_approval(
+                    action=risk.action,
+                    description=risk.description,
+                    risk_level=risk.level,
+                    target=risk.target,
+                    task_id=self._session.current_task_id,
+                    emit_request=self._session.send_json,
+                    timeout_s=self._session.runtime.cfg.agent.safety_confirm_timeout_s,
+                )
+                if not approved:
+                    await self._session.push_status(
+                        "idle" if reason == "aborted" else "planning",
+                        f"高危操作未获批准（{reason}）",
+                    )
+                    return ActionResult(
+                        command=cmd,
+                        ok=False,
+                        error=f"safety_denied:{reason}",
+                        elapsed_ms=0.0,
+                        simulated=True,
+                    )
+                await self._session.push_status("acting", f"已确认，正在执行：{cmd.raw}")
+
+        # 2. Virtual cursor target notification (rendered by Electron transparent overlay)
+        await self._session.emit_cursor_for_command(cmd, frame)
+
+        # 3. Execute on OS via Python's sole-owner executor
+        res = await self.inner.execute(cmd, frame)
+        return res
+
+
+class SidecarSession:
+    """Manages one connected Electron frontend over `/v1/sidecar`."""
+
+    def __init__(
+        self,
+        ws: WebSocket,
+        base_runtime: SkyDiveRuntime,
+        *,
+        executor: ActionExecutor | None = None,
+        frame_capturer: Any | None = None,
+        model_manager: Any | None = None,
+    ) -> None:
+        self.ws = ws
+        self.base_runtime = base_runtime
+        self.session_id = "sc_" + uuid.uuid4().hex[:14]
+        self._send_lock = asyncio.Lock()
+        self._closed = False
+        self._model_manager = model_manager
+
+        cfg = copy.deepcopy(base_runtime.cfg)
+        self.approval_gate = ApprovalGate(default_timeout_s=cfg.agent.safety_confirm_timeout_s)
+
+        if executor is not None:
+            inner_exec = executor
+        elif base_runtime._custom_executor:
+            inner_exec = base_runtime.executor
+        elif cfg.agent.dry_run:
+            inner_exec = DryRunExecutor()
+        else:
+            inner_exec = make_platform_executor(
+                target=normalize_device_target(cfg.agent.device_target),
+                dry_run=False,
+                coord_space=cfg.agent.coord_space,
+                adb_serial=cfg.agent.adb_serial,
+                adb_path=cfg.agent.adb_path,
+            )
+
+        self._guarded_executor = _SidecarGuardedExecutor(self, inner_exec)
+        self._frame_capturer = frame_capturer
+
+        session_llm = (
+            base_runtime.llm.for_session(self.session_id)
+            if hasattr(base_runtime.llm, "for_session")
+            else base_runtime.llm
+        )
+        self.runtime = SkyDiveRuntime(
+            cfg,
+            llm=session_llm,
+            asr=base_runtime.asr,
+            executor=self._guarded_executor,
+            history=HistoryStore(cfg.context.runs_dir, session_id=self.session_id),
+            frame_provider=self._provide_frame,
+        )
+        self.runtime.on_event(self._on_runtime_event)
+
+        self.state: str = "idle"
+        self.summary: str = "就绪，等待语音或文本指令"
+        self.active_app: str = ""
+        self.current_task_id: str | None = None
+        self.current_goal: str | None = None
+        self._preapproved_tasks: set[str] = set()
+        self._pending_steers: list[str] = []
+        self._task_runner: asyncio.Task[Any] | None = None
+        self._frame_stream_enabled: bool = False
+        self._frame_fps: float = max(0.2, min(4.0, float(cfg.agent.sidecar_frame_fps)))
+        self._frame_stream_task: asyncio.Task[Any] | None = None
+        self._last_pushed_frame_bytes: bytes | None = None
+        self._stream_seq: int = 0
+
+    def is_task_preapproved(self, task_id: str | None) -> bool:
+        return bool(task_id and task_id in self._preapproved_tasks)
+
+    def _refresh_active_app(self) -> str:
+        if sys.platform == "win32":
+            ctx = get_windows_active_window_context(include_monitors=False)
+            self.active_app = str(ctx.get("activeApp") or "")
+        return self.active_app
+
+    def _provide_frame(self, seq: int) -> ScreenFrame:
+        if callable(self._frame_capturer):
+            return self._frame_capturer(seq)
+        target = normalize_device_target(self.runtime.cfg.agent.device_target)
+        return capture_platform_screen(
+            target=target,
+            max_edge=self.runtime.cfg.agent.watch_max_edge,
+            jpeg_quality=self.runtime.cfg.agent.jpeg_quality,
+            seq=seq,
+            adb_serial=self.runtime.cfg.agent.adb_serial,
+            adb_path=self.runtime.cfg.agent.adb_path,
+        )
+
+    async def send_json(self, payload: dict[str, Any]) -> None:
+        if self._closed:
+            return
+        raw = json.dumps(payload, ensure_ascii=False)
+        async with self._send_lock:
+            try:
+                await self.ws.send_text(raw)
+            except Exception:
+                self._closed = True
+
+    async def push_status(self, state: str, summary: str, *, task_id: str | None = None) -> None:
+        self.state = state
+        self.summary = summary[:280]
+        app_name = self._refresh_active_app()
+        await self.send_json(
+            {
+                "type": "status",
+                "state": state,
+                "summary": self.summary,
+                "activeApp": app_name or None,
+                "taskId": task_id if task_id is not None else self.current_task_id,
+                "timestamp": _now_ms(),
+            }
+        )
+
+    async def push_task_event(self, task_id: str, event_type: str, message: str) -> None:
+        await self.send_json(
+            {
+                "type": "task_event",
+                "taskId": task_id,
+                "event": event_type,
+                "eventType": event_type,
+                "message": message[:320],
+                "timestamp": _now_ms(),
+            }
+        )
+
+    async def emit_cursor_for_command(self, cmd: ActionCommand, frame: ScreenFrame | None) -> None:
+        verb = cmd.verb.lower()
+        if verb in ("noop", "done", "say", "wait", "escalate", "open_app", "open_url"):
+            return
+        x: int | None = None
+        y: int | None = None
+        if "x" in cmd.args and "y" in cmd.args:
+            x, y = int(cmd.args["x"]), int(cmd.args["y"])
+        elif "x2" in cmd.args and "y2" in cmd.args:
+            x, y = int(cmd.args["x2"]), int(cmd.args["y2"])
+        elif "x1" in cmd.args and "y1" in cmd.args:
+            x, y = int(cmd.args["x1"]), int(cmd.args["y1"])
+
+        _, _, pw, ph = get_windows_primary_bounds()
+        fw = frame.width if (frame and frame.width > 0) else pw
+        fh = frame.height if (frame and frame.height > 0) else ph
+        if x is None or y is None:
+            nx, ny = 0.5, 0.5
+            screen_x, screen_y = pw // 2, ph // 2
+        elif self.runtime.cfg.agent.coord_space == "pixel":
+            nx = max(0.0, min(1.0, x / max(1.0, float(fw))))
+            ny = max(0.0, min(1.0, y / max(1.0, float(fh))))
+            screen_x = int(round(nx * pw))
+            screen_y = int(round(ny * ph))
+        else:
+            nx = max(0.0, min(1.0, x / 1000.0))
+            ny = max(0.0, min(1.0, y / 1000.0))
+            screen_x = int(round(nx * pw))
+            screen_y = int(round(ny * ph))
+
+        label = cmd.raw[:48]
+        await self.send_json(
+            {
+                "type": "cursor_target",
+                "x": screen_x,
+                "y": screen_y,
+                "nx": round(nx, 4),
+                "ny": round(ny, 4),
+                "action": _cursor_action_kind(verb),
+                "label": label,
+                "timestamp": _now_ms(),
+            }
+        )
+
+    async def _on_runtime_event(self, ev: EngineEvent) -> None:
+        tid = self.current_task_id
+        if ev.type == "action.emit":
+            raw = str(ev.data.get("raw") or "")
+            verb = str(ev.data.get("verb") or "")
+            if verb and verb != "noop":
+                await self.push_status("acting", f"正在执行：{raw}", task_id=tid)
+        elif ev.type == "action.result":
+            raw = str(ev.data.get("raw") or "")
+            ok = bool(ev.data.get("ok"))
+            err = ev.data.get("error")
+            if tid:
+                msg = f"步骤完成：{raw}" if ok else f"步骤失败：{raw} ({err})"
+                await self.push_task_event(tid, "step_done", msg)
+        elif ev.type == "reflection.started":
+            await self.push_status("planning", "正在校验画面并规划下一步...", task_id=tid)
+        elif ev.type == "assistant.reply":
+            text = str(ev.data.get("text") or "").strip()
+            if text and tid:
+                await self.push_task_event(tid, "step_done", text)
+        elif ev.type == "error":
+            msg = str(ev.data.get("message") or "执行发生异常")
+            await self.push_status("error", msg, task_id=tid)
+
+    async def _cancel_active_runner(self, reason: str, *, emit_aborted: bool = True) -> None:
+        old_tid = self.current_task_id
+        self.approval_gate.cancel_all(reason)
+        await self.runtime.stop_current(reason=reason)
+        runner = self._task_runner
+        if runner is not None and not runner.done() and runner is not asyncio.current_task():
+            runner.cancel()
+            await asyncio.gather(runner, return_exceptions=True)
+        self._task_runner = None
+        self._pending_steers.clear()
+        if old_tid and emit_aborted:
+            await self.push_task_event(old_tid, "aborted", f"任务已中止：{reason}")
+        self.current_task_id = None
+        self.current_goal = None
+
+    async def handle_user_intent(self, msg: dict[str, Any]) -> None:
+        text = str(msg.get("text") or "").strip()
+        if not text:
+            return
+        task_id = str(msg.get("id") or f"task_{uuid.uuid4().hex[:10]}")
+        mode = str(msg.get("mode") or "auto").strip().lower()
+
+        # Preempt any in-flight task cleanly
+        if self._task_runner is not None and not self._task_runner.done():
+            await self._cancel_active_runner("superseded_by_new_intent", emit_aborted=True)
+
+        self.current_task_id = task_id
+        self.current_goal = text
+        self._pending_steers.clear()
+        self._task_runner = asyncio.create_task(self._execute_intent(task_id, text, mode))
+
+    async def _execute_intent(self, task_id: str, text: str, mode: str) -> None:
+        try:
+            await self.push_task_event(task_id, "started", f"开始执行：{text}")
+
+            # Check intent-level safety guardrail up front for explicit high-risk commands
+            if self.runtime.cfg.agent.safety_confirm_enabled:
+                intent_risk = assess_intent_risk(text, active_app=self._refresh_active_app())
+                if intent_risk.requires_confirm:
+                    await self.push_status("waiting_confirm", f"等待确认：{intent_risk.description}", task_id=task_id)
+                    approved, reason = await self.approval_gate.request_approval(
+                        action=intent_risk.action,
+                        description=intent_risk.description,
+                        risk_level=intent_risk.level,
+                        target=intent_risk.target,
+                        task_id=task_id,
+                        emit_request=self.send_json,
+                        timeout_s=self.runtime.cfg.agent.safety_confirm_timeout_s,
+                    )
+                    if not approved:
+                        await self.push_task_event(task_id, "aborted", f"高危任务已取消（{reason}）")
+                        await self.push_status("idle", "已取消高危操作", task_id=None)
+                        return
+                    self._preapproved_tasks.add(task_id)
+
+            # System 1 Fast Path: sub-100ms atomic execution without VLM latency
+            fast_cmds = match_fast_path_commands(text, frame=self.runtime.latest_frame)
+            if fast_cmds is not None and mode in ("fast", "auto"):
+                await self.push_status("acting", f"快路径执行：{text}", task_id=task_id)
+                for cmd in fast_cmds:
+                    res = await self._guarded_executor.execute(cmd, self.runtime.latest_frame)
+                    if not res.ok:
+                        await self.push_task_event(task_id, "failed", f"执行失败：{res.error or cmd.raw}")
+                        await self.push_status("error", f"快路径失败：{res.error}", task_id=task_id)
+                        return
+                    await self.push_task_event(task_id, "step_done", f"已完成：{cmd.raw}")
+                await self.push_task_event(task_id, "completed", f"已完成：{text}")
+                await self.push_status("idle", f"已完成：{text}", task_id=None)
+                return
+
+            if mode == "fast":
+                await self.push_task_event(task_id, "failed", f"快路径不支持该复杂指令，请使用 auto 模式：{text}")
+                await self.push_status("idle", "快路径未匹配，已回退空闲", task_id=None)
+                return
+
+            # System 2 Slow VLM Planning & Execution Loop (with single-step steer re-plan loop)
+            current_prompt = text
+            while True:
+                await self.push_status("planning", f"正在规划：{current_prompt}", task_id=task_id)
+                try:
+                    result = await self.runtime.submit_text(current_prompt, source="sidecar", wait=True)
+                    status = str(result.get("status") or "completed")
+                except asyncio.CancelledError:
+                    if self._pending_steers and not self._closed:
+                        result = {"status": "stopped"}
+                        status = "stopped"
+                    else:
+                        raise
+
+                # If user sent mid-flight `steer` feedback while running, immediately replan on next beat!
+                if self._pending_steers:
+                    feedback = "；".join(self._pending_steers)
+                    self._pending_steers.clear()
+                    current_prompt = (
+                        f"原任务：{text}\n"
+                        f"【用户中途实时纠偏】：{feedback}\n"
+                        "请立刻根据最新屏幕截图与上述纠偏指令调整下一步操作。"
+                    )
+                    self.current_goal = f"{text}（纠偏：{feedback}）"
+                    await self.push_task_event(task_id, "step_done", f"已采纳纠偏并重新规划：{feedback}")
+                    continue
+
+                if status == "completed":
+                    await self.push_task_event(task_id, "completed", f"任务完成：{text}")
+                    await self.push_status("idle", f"已完成：{text}", task_id=None)
+                elif status == "stopped":
+                    await self.push_task_event(task_id, "aborted", "任务已中止")
+                    await self.push_status("idle", "已中止当前任务", task_id=None)
+                else:
+                    err_msg = str(result.get("error") or status)
+                    await self.push_task_event(task_id, "failed", f"任务未完成：{err_msg}")
+                    await self.push_status("error", f"执行异常：{err_msg}", task_id=task_id)
+                break
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            await self.push_task_event(task_id, "failed", f"执行异常：{exc}")
+            await self.push_status("error", f"执行异常：{exc}", task_id=task_id)
+        finally:
+            self._preapproved_tasks.discard(task_id)
+            if self.current_task_id == task_id:
+                self.current_task_id = None
+                self.current_goal = None
+
+    async def handle_steer(self, msg: dict[str, Any]) -> None:
+        feedback = str(msg.get("feedback") or "").strip()
+        if not feedback:
+            return
+        task_id = str(msg.get("taskId") or self.current_task_id or "")
+        if not self.current_task_id or self._task_runner is None or self._task_runner.done():
+            # No running task -> treat steer directly as a new intent
+            await self.handle_user_intent({"id": task_id or None, "text": feedback, "mode": "auto"})
+            return
+
+        # Queue steering feedback and immediately interrupt the current step so replanning happens in 1 step!
+        self._pending_steers.append(feedback)
+        self.runtime.push_live_stream_update(speech=feedback)
+        await self.push_status("planning", f"收到纠偏，正在即时重规划：{feedback}", task_id=self.current_task_id)
+        await self.runtime.stop_current(reason="steer_replan")
+
+    async def handle_abort(self, msg: dict[str, Any]) -> None:
+        reason = str(msg.get("reason") or "user_abort")
+        await self._cancel_active_runner(reason, emit_aborted=True)
+        await self.push_status("idle", f"已急停（{reason}）", task_id=None)
+
+    async def handle_confirm_response(self, msg: dict[str, Any]) -> None:
+        confirm_id = str(msg.get("confirmId") or "")
+        approved = bool(msg.get("approved", False))
+        if confirm_id:
+            self.approval_gate.resolve(confirm_id, approved)
+
+    async def handle_session_config(self, msg: dict[str, Any]) -> None:
+        cfg_llm = self.runtime.cfg.llm
+        cfg_agent = self.runtime.cfg.agent
+        if isinstance(msg.get("provider"), str) and msg["provider"].strip():
+            cfg_llm.provider = msg["provider"].strip().lower()
+            self.base_runtime.cfg.llm.provider = cfg_llm.provider
+        if isinstance(msg.get("vlmEndpoint"), str) and sanitize_ascii_field(msg["vlmEndpoint"]):
+            cfg_llm.base_url = sanitize_ascii_field(msg["vlmEndpoint"]).rstrip("/")
+            self.base_runtime.cfg.llm.base_url = cfg_llm.base_url
+        if isinstance(msg.get("model"), str) and sanitize_ascii_field(msg["model"]):
+            cfg_llm.model = sanitize_ascii_field(msg["model"])
+            self.base_runtime.cfg.llm.model = cfg_llm.model
+        if isinstance(msg.get("antigravityModel"), str) and msg["antigravityModel"].strip():
+            cfg_llm.antigravity_model = msg["antigravityModel"].strip()
+            self.base_runtime.cfg.llm.antigravity_model = cfg_llm.antigravity_model
+        if isinstance(msg.get("apiKey"), str):
+            key = sanitize_ascii_field(msg["apiKey"])
+            cfg_llm.api_key_value = key
+            cfg_llm.api_key_cleared = key == ""
+            self.base_runtime.cfg.llm.api_key_value = key
+            self.base_runtime.cfg.llm.api_key_cleared = key == ""
+        if isinstance(msg.get("dpiMode"), str) and msg["dpiMode"].strip():
+            cfg_agent.dpi_mode = set_windows_dpi_mode(msg["dpiMode"].strip())
+            self.base_runtime.cfg.agent.dpi_mode = cfg_agent.dpi_mode
+        if isinstance(msg.get("safetyConfirmEnabled"), bool):
+            cfg_agent.safety_confirm_enabled = msg["safetyConfirmEnabled"]
+        if isinstance(msg.get("safetyConfirmTimeoutS"), (int, float)):
+            cfg_agent.safety_confirm_timeout_s = max(1.0, float(msg["safetyConfirmTimeoutS"]))
+            self.approval_gate.default_timeout_s = cfg_agent.safety_confirm_timeout_s
+        if isinstance(msg.get("dryRun"), bool):
+            cfg_agent.dry_run = msg["dryRun"]
+            if not self.base_runtime._custom_executor:
+                self._guarded_executor.inner = (
+                    DryRunExecutor()
+                    if cfg_agent.dry_run
+                    else make_platform_executor(
+                        target=normalize_device_target(cfg_agent.device_target),
+                        dry_run=False,
+                        coord_space=cfg_agent.coord_space,
+                        adb_serial=cfg_agent.adb_serial,
+                        adb_path=cfg_agent.adb_path,
+                    )
+                )
+        if isinstance(msg.get("frameFps"), (int, float)):
+            self._frame_fps = max(0.2, min(4.0, float(msg["frameFps"])))
+        if isinstance(msg.get("frameStreamEnabled"), bool):
+            self._set_frame_stream(msg["frameStreamEnabled"])
+
+        await self.push_status(self.state, "配置已热更新", task_id=self.current_task_id)
+
+    def _set_frame_stream(self, enabled: bool) -> None:
+        self._frame_stream_enabled = enabled
+        if enabled and (self._frame_stream_task is None or self._frame_stream_task.done()):
+            self._frame_stream_task = asyncio.create_task(self._frame_stream_loop())
+        elif not enabled and self._frame_stream_task is not None and not self._frame_stream_task.done():
+            self._frame_stream_task.cancel()
+            self._frame_stream_task = None
+
+    async def _frame_stream_loop(self) -> None:
+        """Forward low-FPS (~1 FPS or change-triggered) JPEG frames from Python -> Electron."""
+        try:
+            while not self._closed and self._frame_stream_enabled:
+                interval = 1.0 / max(0.2, self._frame_fps)
+                try:
+                    self._stream_seq += 1
+                    frame = await asyncio.to_thread(self._provide_frame, self._stream_seq)
+                    ratio = await asyncio.to_thread(
+                        SkyDiveRuntime._visual_diff_ratio,
+                        self._last_pushed_frame_bytes,
+                        frame.jpeg_bytes,
+                    )
+                    if self._last_pushed_frame_bytes is None or ratio >= 0.015:
+                        self._last_pushed_frame_bytes = frame.jpeg_bytes
+                        compact = SkyDiveRuntime._downscale_frame(frame, 1024, jpeg_quality=55)
+                        await self.send_json(
+                            {
+                                "type": "screen_frame",
+                                "seq": frame.seq,
+                                "width": compact.width,
+                                "height": compact.height,
+                                "mimeType": compact.mime_type,
+                                "data": base64.b64encode(compact.jpeg_bytes).decode("ascii"),
+                                "changeRatio": round(ratio, 4),
+                                "activeApp": self._refresh_active_app() or None,
+                                "timestamp": _now_ms(),
+                            }
+                        )
+                except Exception:
+                    pass
+                await asyncio.sleep(interval)
+        except asyncio.CancelledError:
+            raise
+
+    async def run(self) -> None:
+        await self.ws.accept()
+        unsub_models = None
+        if self._model_manager is not None and hasattr(self._model_manager, "subscribe"):
+            q = self._model_manager.subscribe()
+
+            async def _pump_model_events() -> None:
+                try:
+                    while not self._closed:
+                        ev = await q.get()
+                        await self.send_json({"type": "model_download_progress", **ev})
+                except asyncio.CancelledError:
+                    raise
+
+            model_task = asyncio.create_task(_pump_model_events())
+            unsub_models = (q, model_task)
+
+        try:
+            await self.push_status("idle", "Sidecar 已连接，等待指令", task_id=None)
+            while True:
+                raw = await self.ws.receive_text()
+                try:
+                    msg = json.loads(raw)
+                except json.JSONDecodeError:
+                    await self.push_status("error", "收到无效 JSON 消息")
+                    continue
+                if not isinstance(msg, dict):
+                    continue
+                mtype = str(msg.get("type") or "").strip().lower()
+                if mtype == "user_intent":
+                    await self.handle_user_intent(msg)
+                elif mtype == "steer":
+                    await self.handle_steer(msg)
+                elif mtype == "abort":
+                    await self.handle_abort(msg)
+                elif mtype == "confirm_response":
+                    await self.handle_confirm_response(msg)
+                elif mtype == "session_config":
+                    await self.handle_session_config(msg)
+                elif mtype == "ping":
+                    await self.send_json({"type": "pong", "timestamp": _now_ms()})
+        except WebSocketDisconnect:
+            pass
+        finally:
+            self._closed = True
+            self._set_frame_stream(False)
+            await self._cancel_active_runner("ws_disconnect", emit_aborted=False)
+            if unsub_models is not None:
+                q, mtask = unsub_models
+                mtask.cancel()
+                await asyncio.gather(mtask, return_exceptions=True)
+                self._model_manager.unsubscribe(q)
+            await self.runtime.aclose()

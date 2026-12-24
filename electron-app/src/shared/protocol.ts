@@ -1,0 +1,352 @@
+/**
+ * MiniSkydive Electron <-> Python Sidecar 共享类型与协议定义
+ */
+
+export type EngineState =
+  | "idle"
+  | "listening"
+  | "planning"
+  | "acting"
+  | "waiting_confirm"
+  | "error";
+
+export type RiskLevel = "low" | "medium" | "high" | "critical";
+
+export type CursorAction = "move" | "click" | "type" | "scroll";
+
+export type TaskEventKind =
+  | "started"
+  | "step_done"
+  | "completed"
+  | "aborted"
+  | "failed";
+
+// -------------------- Electron -> Python --------------------
+
+export interface UserIntentMessage {
+  type: "user_intent";
+  id: string;
+  text: string;
+  mode?: "fast" | "auto";
+  timestamp: number;
+}
+
+export interface SteerMessage {
+  type: "steer";
+  taskId: string;
+  feedback: string;
+  timestamp: number;
+}
+
+export interface AbortMessage {
+  type: "abort";
+  taskId?: string;
+  reason: string;
+}
+
+export interface ConfirmResponseMessage {
+  type: "confirm_response";
+  confirmId: string;
+  approved: boolean;
+}
+
+export interface SessionConfigMessage {
+  type: "session_config";
+  provider?: "openai_compat" | "agy_acp";
+  vlmEndpoint?: string;
+  model?: string;
+  antigravityModel?: string;
+  apiKey?: string;
+  dpiMode?: "per_monitor_v2" | "system" | "auto";
+  safetyConfirmEnabled?: boolean;
+  safetyConfirmTimeoutS?: number;
+  dryRun?: boolean;
+  frameStreamEnabled?: boolean;
+  frameFps?: number;
+}
+
+export type ClientToSidecarMessage =
+  | UserIntentMessage
+  | SteerMessage
+  | AbortMessage
+  | ConfirmResponseMessage
+  | SessionConfigMessage
+  | { type: "ping"; timestamp?: number };
+
+// -------------------- Python -> Electron --------------------
+
+export interface StatusMessage {
+  type: "status";
+  state: EngineState;
+  summary: string;
+  activeApp?: string | null;
+  taskId?: string | null;
+  timestamp: number;
+}
+
+export interface CursorTargetMessage {
+  type: "cursor_target";
+  x: number;
+  y: number;
+  nx: number;
+  ny: number;
+  action: CursorAction;
+  label?: string;
+  timestamp: number;
+}
+
+export interface ConfirmRequestMessage {
+  type: "confirm_request";
+  confirmId: string;
+  taskId?: string | null;
+  action: string;
+  description: string;
+  riskLevel: RiskLevel;
+  target?: string | null;
+  timestamp: number;
+}
+
+export interface TaskEventMessage {
+  type: "task_event";
+  taskId: string;
+  event: TaskEventKind;
+  eventType?: TaskEventKind;
+  message: string;
+  timestamp: number;
+}
+
+export interface ScreenFrameMessage {
+  type: "screen_frame";
+  seq: number;
+  width: number;
+  height: number;
+  mimeType: string;
+  data: string; // base64 JPEG
+  changeRatio: number;
+  activeApp?: string | null;
+  timestamp: number;
+}
+
+export interface ModelDownloadProgressMessage {
+  type: "model_download_progress";
+  modelId: string;
+  status: "not_installed" | "downloading" | "installed" | "cancelled" | "error";
+  target?: "llama_omni" | "llama_cpp";
+  downloading?: boolean;
+  installed?: boolean;
+  hasFullDuplexOmni?: boolean;
+  hasLlamaServer?: boolean;
+  downloadedBytes: number;
+  totalBytes: number;
+  progress: number;
+  speedBps: number;
+  message: string;
+}
+
+export type SidecarToClientMessage =
+  | StatusMessage
+  | CursorTargetMessage
+  | ConfirmRequestMessage
+  | TaskEventMessage
+  | ScreenFrameMessage
+  | ModelDownloadProgressMessage
+  | { type: "pong"; timestamp: number };
+
+// -------------------- Antigravity & Local Models --------------------
+
+export interface AntigravityAuthStatus {
+  protocol: "agy-acp";
+  cliInstalled: boolean;
+  cliPath: string;
+  agentName: string;
+  agentVersion: string;
+  appDataDir: string;
+  isolatedLogin: boolean;
+  loggedIn: boolean;
+  statusMessage: string;
+  authMethods: Array<{ id: string; name?: string; description?: string }>;
+  models: Array<{ id: string; label: string }>;
+  currentModelId: string;
+  activeAuthMode: "agy_acp_oauth" | "unauthenticated";
+  loginInProgress: boolean;
+  loginUrl: string | null;
+  lastError: string | null;
+}
+
+export interface LlamaRuntimeStatus {
+  runtimeDir: string;
+  installed: boolean;
+  downloading?: boolean;
+  target?: "llama_omni" | "llama_cpp";
+  omniServerPath: string;
+  llamaServerPath: string;
+  hasFullDuplexOmni: boolean;
+  hasLlamaServer: boolean;
+  has7z?: boolean;
+  repoUrl: string;
+  omniReleasesUrl: string;
+  status: "idle" | "downloading" | "installed" | "error" | "cancelled";
+  backend: "cuda" | "vulkan";
+  progress: number;
+  downloadedBytes: number;
+  totalBytes: number;
+  message: string;
+  tag: string;
+}
+
+export interface LocalModelEntry {
+  id: string;
+  name: string;
+  vendor: string;
+  params: string;
+  quant?: string;
+  description: string;
+  modalities: string[];
+  full_duplex: boolean;
+  role?: "full_duplex_voice" | "local_vlm";
+  custom_repo_required?: boolean;
+  modelscope_repo: string;
+  huggingface_repo: string;
+  estimated_disk_gb: number;
+  min_vram_gb: number;
+  recommended_vram_gb: number;
+  default_serve_port: number;
+  protocol: "llama_omni_duplex" | "openai_realtime" | "minicpm_duplex" | "openai_compat";
+  localDir: string;
+  installed: boolean;
+  downloadedBytes: number;
+  totalBytes: number;
+  progress: number;
+  speedBps: number;
+  status: "not_installed" | "downloading" | "installed" | "cancelled" | "error";
+  message: string;
+  vramFit: "recommended" | "compatible" | "insufficient" | "unknown";
+  serving: boolean;
+  serveUrl: string | null;
+  openaiBaseUrl?: string | null;
+  bridgeWsPath?: string | null;
+  serveState?: {
+    ok?: boolean;
+    status?: "starting" | "loading" | "ready" | "error";
+    device?: string;
+    vramUsedGb?: number;
+    ttsEnabled?: boolean;
+    error?: string | null;
+  } | null;
+  serveLog?: string;
+}
+
+export interface LocalModelsResponse {
+  modelsRoot: string;
+  freeDiskGb: number;
+  hardware: {
+    gpus: Array<{ name: string; vramGb: number }>;
+    gpuCount: number;
+    totalVramGb: number;
+  };
+  runtime?: LlamaRuntimeStatus;
+  servingModelId: string | null;
+  models: LocalModelEntry[];
+}
+
+// -------------------- Realtime Foreground Config --------------------
+
+export type RealtimeProviderId =
+  | "qwen_omni_realtime"
+  | "glm_realtime"
+  | "openai_realtime"
+  | "gemini_live_1"
+  | "local_omni"
+  | "local_asr_fallback";
+
+export interface AppSettings {
+  sidecarUrl: string;
+  // Backend CUA Brain
+  backendProvider: "agy_acp" | "openai_compat";
+  antigravityModel: string;
+  vlmEndpoint: string;
+  vlmModel: string;
+  vlmApiKey: string;
+  dpiMode: "per_monitor_v2" | "system" | "auto";
+  virtualCursor: boolean;
+  safetyConfirmEnabled: boolean;
+  dryRun: boolean;
+  // Foreground Realtime Voice
+  realtimeProvider: RealtimeProviderId;
+  realtimeEndpoint: string;
+  realtimeModel: string;
+  realtimeApiKey: string;
+  realtimeVoice: string;
+  sendScreenFramesToRealtime: boolean;
+  frameFps: number;
+  // Local Model Downloads
+  localModelSource: "modelscope" | "huggingface";
+  localModelsDir: string;
+  activeLocalModelId: string;
+  localOmniEndpoint: string;
+  // Hotkeys
+  wakeHotkey: string;
+  abortHotkey: string;
+}
+
+export interface SidecarHealth {
+  running: boolean;
+  managed: boolean;
+  url: string;
+  pid: number | null;
+  state: string;
+  lastError: string | null;
+  restartCount: number;
+}
+
+export interface ElectronBridgeAPI {
+  getTheme: () => Promise<"dark" | "light">;
+  onThemeChange: (cb: (theme: "dark" | "light") => void) => () => void;
+  getSettings: () => Promise<AppSettings>;
+  saveSettings: (partial: Partial<AppSettings>) => Promise<AppSettings>;
+  onSettingsChanged: (cb: (settings: AppSettings) => void) => () => void;
+  getSidecarStatus: () => Promise<SidecarHealth>;
+  restartSidecar: () => Promise<SidecarHealth>;
+  onSidecarStatus: (cb: (status: SidecarHealth) => void) => () => void;
+  openSettingsWindow: () => Promise<void>;
+  openExternalUrl: (url: string) => Promise<void>;
+  pickDirectory: (defaultPath?: string) => Promise<string | null>;
+  pickGgufFiles: (defaultPath?: string) => Promise<string[]>;
+  openLocalPath: (dirPath: string) => Promise<void>;
+  broadcastCursorTarget: (target: CursorTargetMessage) => void;
+  onCursorTarget: (cb: (target: CursorTargetMessage) => void) => () => void;
+  broadcastCaption: (payload: { text: string; role: "user" | "assistant" | "status" }) => void;
+  onCaption: (cb: (payload: { text: string; role: "user" | "assistant" | "status" }) => void) => () => void;
+  openConfirmDialog: (req: ConfirmRequestMessage) => Promise<void>;
+  onConfirmPayload: (cb: (req: ConfirmRequestMessage) => void) => () => void;
+  submitConfirmDecision: (confirmId: string, approved: boolean) => Promise<void>;
+  onConfirmDecision: (cb: (decision: { confirmId: string; approved: boolean }) => void) => () => void;
+  onHotkeyWake: (cb: () => void) => () => void;
+  onHotkeyAbort: (cb: () => void) => () => void;
+}
+
+export const DEFAULT_APP_SETTINGS: AppSettings = {
+  sidecarUrl: "http://127.0.0.1:8790",
+  backendProvider: "agy_acp",
+  antigravityModel: "gemini-4-neon",
+  vlmEndpoint: "http://127.0.0.1:8000/v1",
+  vlmModel: "Qwen/Qwen2.5-VL-72B-Instruct",
+  vlmApiKey: "",
+  dpiMode: "per_monitor_v2",
+  virtualCursor: true,
+  safetyConfirmEnabled: true,
+  dryRun: false,
+  realtimeProvider: "qwen_omni_realtime",
+  realtimeEndpoint: "wss://dashscope.aliyuncs.com/api-ws/v1/realtime",
+  realtimeModel: "qwen-omni-turbo-realtime",
+  realtimeApiKey: "",
+  realtimeVoice: "Cherry",
+  sendScreenFramesToRealtime: true,
+  frameFps: 1.0,
+  localModelSource: "modelscope",
+  localModelsDir: "",
+  activeLocalModelId: "minicpm-o-4.5",
+  localOmniEndpoint: "ws://127.0.0.1:8790/v1/local-omni/ws",
+  wakeHotkey: "CommandOrControl+Shift+Space",
+  abortHotkey: "CommandOrControl+Shift+Escape",
+};

@@ -34,6 +34,7 @@ from ..audio.vad import StreamingVAD, make_vad
 from ..config import AppConfig
 from ..context.history_store import HistoryStore, parse_recall_directive
 from ..context.memory import SharedKVCacheMemory32K
+from ..llm.antigravity_provider import SwitchableDualModeLLM
 from ..llm.client import DualModeLLM, UnifiedDualModeLLM
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt
@@ -75,7 +76,7 @@ class SkyDiveRuntime:
             self.history = HistoryStore(self.cfg.context.runs_dir)
         self._owns_llm = llm is None
         self._owns_asr = asr is None
-        self.llm: DualModeLLM = llm or UnifiedDualModeLLM(self.cfg.llm, session_id=self.history.session_id)
+        self.llm: DualModeLLM = llm or SwitchableDualModeLLM(self.cfg.llm, session_id=self.history.session_id)
         self.asr: FastASR = asr or make_asr(self.cfg.asr)
         self._custom_executor = executor is not None
         self.executor: ActionExecutor = executor or self._build_default_executor()

@@ -1,0 +1,288 @@
+import type {
+  AntigravityAuthStatus,
+  ClientToSidecarMessage,
+  LocalModelsResponse,
+  SidecarToClientMessage,
+} from "../../shared/protocol";
+
+export type SidecarEventHandler = (msg: SidecarToClientMessage) => void;
+
+export class SidecarClient {
+  private baseUrl: string;
+  private ws: WebSocket | null = null;
+  private reconnectTimer: number | null = null;
+  private closed = false;
+  private connected = false;
+  private listeners = new Set<SidecarEventHandler>();
+  private connListeners = new Set<(connected: boolean) => void>();
+
+  constructor(baseUrl = "http://127.0.0.1:8790") {
+    this.baseUrl = baseUrl.replace(/\/+$/, "");
+  }
+
+  setBaseUrl(url: string): void {
+    const clean = url.replace(/\/+$/, "");
+    if (clean !== this.baseUrl) {
+      this.baseUrl = clean;
+      this.reconnect();
+    }
+  }
+
+  get httpUrl(): string {
+    return this.baseUrl;
+  }
+
+  get wsUrl(): string {
+    return this.baseUrl.replace(/^http/i, "ws") + "/v1/sidecar";
+  }
+
+  get isConnected(): boolean {
+    return this.connected;
+  }
+
+  onMessage(cb: SidecarEventHandler): () => void {
+    this.listeners.add(cb);
+    return () => this.listeners.delete(cb);
+  }
+
+  onConnectionChange(cb: (connected: boolean) => void): () => void {
+    this.connListeners.add(cb);
+    return () => this.connListeners.delete(cb);
+  }
+
+  connect(): void {
+    this.closed = false;
+    this.openSocket();
+  }
+
+  reconnect(): void {
+    this.disconnect();
+    this.closed = false;
+    this.openSocket();
+  }
+
+  disconnect(): void {
+    this.closed = true;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.ws) {
+      try {
+        this.ws.close();
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
+    this.setConnected(false);
+  }
+
+  private setConnected(val: boolean): void {
+    if (this.connected === val) return;
+    this.connected = val;
+    for (const cb of this.connListeners) cb(val);
+  }
+
+  private openSocket(): void {
+    if (this.closed) return;
+    try {
+      const ws = new WebSocket(this.wsUrl);
+      this.ws = ws;
+      ws.onopen = () => {
+        this.setConnected(true);
+      };
+      ws.onmessage = (ev) => {
+        try {
+          const parsed = JSON.parse(String(ev.data)) as SidecarToClientMessage;
+          for (const cb of this.listeners) cb(parsed);
+        } catch {
+          // ignore malformed event
+        }
+      };
+      ws.onclose = () => {
+        this.setConnected(false);
+        this.ws = null;
+        if (!this.closed) {
+          this.reconnectTimer = window.setTimeout(() => this.openSocket(), 1800);
+        }
+      };
+      ws.onerror = () => {
+        // handled by onclose
+      };
+    } catch {
+      if (!this.closed) {
+        this.reconnectTimer = window.setTimeout(() => this.openSocket(), 2000);
+      }
+    }
+  }
+
+  send(msg: ClientToSidecarMessage): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    this.ws.send(JSON.stringify(msg));
+    return true;
+  }
+
+  sendUserIntent(text: string, mode: "fast" | "auto" = "auto", id?: string): string {
+    const taskId = id || `task_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    this.send({
+      type: "user_intent",
+      id: taskId,
+      text,
+      mode,
+      timestamp: Date.now(),
+    });
+    return taskId;
+  }
+
+  sendSteer(taskId: string, feedback: string): boolean {
+    return this.send({
+      type: "steer",
+      taskId,
+      feedback,
+      timestamp: Date.now(),
+    });
+  }
+
+  sendAbort(reason = "user_abort", taskId?: string): boolean {
+    return this.send({
+      type: "abort",
+      taskId,
+      reason,
+    });
+  }
+
+  sendConfirmResponse(confirmId: string, approved: boolean): boolean {
+    return this.send({
+      type: "confirm_response",
+      confirmId,
+      approved,
+    });
+  }
+
+  // -------------------- REST APIs --------------------
+
+  async getAntigravityStatus(refresh = false): Promise<AntigravityAuthStatus> {
+    const resp = await fetch(`${this.baseUrl}/v1/auth/antigravity/status?refresh=${refresh ? "1" : "0"}`);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return (await resp.json()) as AntigravityAuthStatus;
+  }
+
+  async startAntigravityLogin(methodId = "oauth-personal"): Promise<{
+    ok: boolean;
+    loginInProgress?: boolean;
+    loginUrl?: string | null;
+    error?: string;
+    status: AntigravityAuthStatus;
+  }> {
+    const resp = await fetch(`${this.baseUrl}/v1/auth/antigravity/login`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ method_id: methodId }),
+    });
+    return await resp.json();
+  }
+
+  async logoutAntigravity(): Promise<{ ok: boolean; status: AntigravityAuthStatus }> {
+    const resp = await fetch(`${this.baseUrl}/v1/auth/antigravity/logout`, { method: "POST" });
+    return await resp.json();
+  }
+
+  async getLocalModels(): Promise<LocalModelsResponse> {
+    const resp = await fetch(`${this.baseUrl}/v1/models/local`);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return (await resp.json()) as LocalModelsResponse;
+  }
+
+  async setLocalModelsRoot(modelsRoot: string): Promise<{ ok: boolean; error?: string } & Partial<LocalModelsResponse>> {
+    const resp = await fetch(`${this.baseUrl}/v1/models/local/config`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ models_root: modelsRoot }),
+    });
+    return await resp.json();
+  }
+
+  async downloadLocalModel(
+    modelId: string,
+    source: "modelscope" | "huggingface",
+    customRepo?: string
+  ): Promise<{ ok?: boolean; error?: string }> {
+    const resp = await fetch(`${this.baseUrl}/v1/models/local/${encodeURIComponent(modelId)}/download`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        source,
+        ...(customRepo && customRepo.trim() ? { custom_repo: customRepo.trim() } : {}),
+      }),
+    });
+    return await resp.json();
+  }
+
+  async importLocalGguf(
+    modelId: string,
+    filePaths: string[]
+  ): Promise<{ ok: boolean; imported?: string[]; localDir?: string; error?: string }> {
+    const resp = await fetch(`${this.baseUrl}/v1/models/local/${encodeURIComponent(modelId)}/import`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ file_paths: filePaths }),
+    });
+    return await resp.json();
+  }
+
+  async cancelLocalModelDownload(modelId: string): Promise<unknown> {
+    const resp = await fetch(`${this.baseUrl}/v1/models/local/${encodeURIComponent(modelId)}/cancel`, {
+      method: "POST",
+    });
+    return await resp.json();
+  }
+
+  async deleteLocalModel(modelId: string): Promise<unknown> {
+    const resp = await fetch(`${this.baseUrl}/v1/models/local/${encodeURIComponent(modelId)}`, {
+      method: "DELETE",
+    });
+    return await resp.json();
+  }
+
+  async serveLocalModel(modelId: string): Promise<{
+    ok: boolean;
+    role?: "full_duplex_voice" | "local_vlm";
+    engine?: string;
+    serveUrl?: string;
+    openaiBaseUrl?: string;
+    bridgeWsPath?: string | null;
+    error?: string;
+  }> {
+    const resp = await fetch(`${this.baseUrl}/v1/models/local/${encodeURIComponent(modelId)}/serve`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({}),
+    });
+    return await resp.json();
+  }
+
+  async stopLocalModelServer(): Promise<unknown> {
+    const resp = await fetch(`${this.baseUrl}/v1/models/local/stop`, { method: "POST" });
+    return await resp.json();
+  }
+
+  async downloadLocalRuntime(
+    backend: "cuda" | "vulkan",
+    target: "llama_omni" | "llama_cpp" = "llama_omni"
+  ): Promise<{ ok: boolean; runtime?: unknown }> {
+    const resp = await fetch(`${this.baseUrl}/v1/models/runtime/download`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ backend, target }),
+    });
+    return await resp.json();
+  }
+
+  async cancelLocalRuntimeDownload(): Promise<unknown> {
+    const resp = await fetch(`${this.baseUrl}/v1/models/runtime/cancel`, { method: "POST" });
+    return await resp.json();
+  }
+}
