@@ -639,6 +639,12 @@ export class RealtimeVoiceManager {
         this.actions.onConnectionState("error", this.lastErrorMsg);
         return;
       }
+      if (etype === "session.loading") {
+        const pct = typeof ev.progress === "number" ? Math.round(Math.max(0, Math.min(1, ev.progress)) * 100) : null;
+        const stage = String(ev.stage || "正在加载本地全双工模型到显存...");
+        this.actions.onConnectionState("connecting", pct !== null ? `${stage} (${pct}%)` : stage);
+        return;
+      }
       if (etype === "session.created") {
         this.lastErrorMsg = null;
         this.actions.onConnectionState("connected", "本地全双工已就绪（MiniCPM-o 4.5 · 请直接说话）");

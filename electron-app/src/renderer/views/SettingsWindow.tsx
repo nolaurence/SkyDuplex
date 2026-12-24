@@ -242,6 +242,26 @@ export function SettingsWindow({ isDark }: { isDark: boolean }) {
           });
           return;
         }
+        const evAny = msg as unknown as Record<string, unknown>;
+        if (evAny.eventKind === "serve_loading") {
+          setLocalModels((prev) => {
+            if (!prev) return prev;
+            const nextServe = evAny.serveState as LocalModelEntry["serveState"];
+            return {
+              ...prev,
+              models: prev.models.map((m) =>
+                m.id === msg.modelId
+                  ? {
+                      ...m,
+                      serving: true,
+                      serveState: nextServe ?? m.serveState,
+                    }
+                  : m
+              ),
+            };
+          });
+          return;
+        }
         setLocalModels((prev) => {
           if (!prev) return prev;
           const isDl = msg.status === "downloading";
@@ -421,7 +441,7 @@ export function SettingsWindow({ isDark }: { isDark: boolean }) {
       await handleSave(next);
       void refreshLocalModels();
 
-      // 轮询显存加载进度直至模型就绪或报错
+      // 轮询显存加载进度直至模型就绪或报错（800ms 刷新一次，实时显示加载阶段与百分比）
       const poll = window.setInterval(async () => {
         try {
           const data = await clientRef.current.getLocalModels();
@@ -433,21 +453,26 @@ export function SettingsWindow({ isDark }: { isDark: boolean }) {
             if (st === "ready") {
               if (isFullDuplex) {
                 setModelNotice(
-                  `全双工模型 ${cur?.name} 已就绪（${cur?.serveState?.device || "llama.cpp-omni"}），现在可在悬浮条直接开麦全双工对话！`
+                  `全双工模型 ${cur?.name} 已就绪（${cur?.serveState?.device || "llama.cpp-omni"}，耗时 ${cur?.serveState?.elapsedSec ?? 0}s），现在可在悬浮条直接开麦全双工对话！`
                 );
               } else {
                 setModelNotice(
-                  `本地 VLM ${cur?.name} 已就绪（${res.openaiBaseUrl || `${res.serveUrl}/v1`}），已接入本地 OpenAI 兼容执行大脑！`
+                  `本地 VLM ${cur?.name} 已就绪（${res.openaiBaseUrl || `${res.serveUrl}/v1`}，耗时 ${cur?.serveState?.elapsedSec ?? 0}s），已接入本地 OpenAI 兼容执行大脑！`
                 );
               }
             } else if (st === "error") {
               setModelsError(`本地模型加载失败：${cur?.serveState?.error || "请检查显存或 CUDA 驱动"}`);
             }
+          } else if (cur?.serveState) {
+            const pct = Math.round((cur.serveState.progress ?? 0) * 100);
+            const stage = cur.serveState.stage || "正在加载显存...";
+            const elapsed = cur.serveState.elapsedSec != null ? ` · 已耗时 ${cur.serveState.elapsedSec}s` : "";
+            setModelNotice(`${cur.name} 加载中（${pct}%）：${stage}${elapsed}`);
           }
         } catch {
           window.clearInterval(poll);
         }
-      }, 2000);
+      }, 800);
       window.setTimeout(() => window.clearInterval(poll), 180000);
     } else {
       setModelsError(res.error || "启动本地服务失败");
@@ -1079,7 +1104,7 @@ export function SettingsWindow({ isDark }: { isDark: boolean }) {
                             ? `已就绪 · ${m.serveState.device || "CUDA"}`
                             : m.serveState?.status === "error"
                               ? "加载失败"
-                              : "正在加载显存..."}
+                              : `正在加载显存 ${Math.round((m.serveState?.progress ?? 0.1) * 100)}%`}
                         </Badge>
                       )}
                     </div>
@@ -1093,6 +1118,30 @@ export function SettingsWindow({ isDark }: { isDark: boolean }) {
                 />
 
                 <Body1 style={{ fontSize: 13 }}>{m.description}</Body1>
+
+                {m.serving && m.serveState && m.serveState.status !== "ready" && m.serveState.status !== "error" && (
+                  <div style={{ display: "flex", flexDirection: "column", gap: 4, marginTop: 4 }}>
+                    <ProgressBar value={Math.max(0.05, Math.min(0.99, m.serveState.progress ?? 0.1))} />
+                    <Caption1 style={{ color: tokens.colorNeutralForeground2 }}>
+                      {m.serveState.stage || "正在将模型权重加载到显存..."}（
+                      {Math.round((m.serveState.progress ?? 0.1) * 100)}%）
+                      {typeof m.serveState.elapsedSec === "number" ? ` · 已耗时 ${m.serveState.elapsedSec.toFixed(1)}s` : ""}
+                    </Caption1>
+                    {m.serveState.logLine && (
+                      <Caption1
+                        style={{
+                          color: tokens.colorNeutralForeground3,
+                          fontFamily: "Consolas, monospace",
+                          whiteSpace: "nowrap",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                        }}
+                      >
+                        {m.serveState.logLine}
+                      </Caption1>
+                    )}
+                  </div>
+                )}
 
                 {m.custom_repo_required && !m.installed && !isDownloading && (
                   <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap", marginTop: 4 }}>

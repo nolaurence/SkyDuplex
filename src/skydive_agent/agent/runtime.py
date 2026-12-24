@@ -42,6 +42,7 @@ from .reflector import PostActionReflector
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
+_FAST_ATOMIC_VERBS = frozenset({"click", "double_click", "right_click", "move", "scroll", "press", "hotkey", "type"})
 _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
 })
@@ -109,6 +110,7 @@ class SkyDiveRuntime:
         self._resume_event = asyncio.Event()
         self._resume_event.set()  # set = running; cleared = soft-paused while user is speaking
         self._last_reflection: ReflectionDecision | None = None
+        self._last_step_latency: dict[str, Any] | None = None
         self._started_at = time.time()
         self._tasks_processed = 0
         self._user_request_count = 0
@@ -235,7 +237,7 @@ class SkyDiveRuntime:
                 if max(w, h) <= max_edge:
                     return frame
                 scale = max_edge / float(max(w, h))
-                im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
+                im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.BILINEAR)
                 buf = io.BytesIO()
                 im.save(buf, format="JPEG", quality=jpeg_quality)
                 return ScreenFrame(
@@ -248,6 +250,19 @@ class SkyDiveRuntime:
                 )
         except Exception:
             return frame
+
+    def _effective_settle_ms(self, step_results: list[ActionResult]) -> int:
+        base_ms = max(0, int(self.cfg.agent.post_action_settle_ms))
+        if base_ms <= 0 or not self.cfg.agent.adaptive_settle_ms:
+            return base_ms
+        gui_verbs = [
+            r.command.verb.lower()
+            for r in step_results
+            if r.command.verb.lower() not in ("say", "done", "noop", "escalate", "wait", *_OVERLAY_VERBS)
+        ]
+        if gui_verbs and all(v in _FAST_ATOMIC_VERBS for v in gui_verbs):
+            return min(base_ms, 60)
+        return base_ms
 
     # ----------------------------------------------------------------- events
     def subscribe(self) -> asyncio.Queue[EngineEvent]:
@@ -300,6 +315,7 @@ class SkyDiveRuntime:
             "permissions": self._check_permissions(),
             "context": self.memory.stats(),
             "last_reflection": self._last_reflection.model_dump() if self._last_reflection else None,
+            "last_step_latency": dict(self._last_step_latency) if self._last_step_latency else None,
         }
 
     def _resolved_target(self) -> str:
@@ -1207,6 +1223,7 @@ class SkyDiveRuntime:
                         self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
                     action_messages = self.memory.messages()
 
+                step_t0 = time.perf_counter()
                 parser = LineActionParser()
                 raw_chunks: list[str] = []
                 step_results: list[ActionResult] = []
@@ -1386,12 +1403,19 @@ class SkyDiveRuntime:
                 fast_escalated = any(r.command.verb == "escalate" for r in step_results)
                 if had_gui_action:
                     any_gui_executed_in_task = True
-                if had_gui_action and not is_pure_wait and self.cfg.agent.post_action_settle_ms > 0 and not self.cfg.agent.dry_run:
-                    await asyncio.sleep(self.cfg.agent.post_action_settle_ms / 1000.0)
+                settle_ms_actual = 0.0
+                if had_gui_action and not is_pure_wait and not self.cfg.agent.dry_run:
+                    eff_settle_ms = self._effective_settle_ms(step_results)
+                    if eff_settle_ms > 0:
+                        t_settle0 = time.perf_counter()
+                        await asyncio.sleep(eff_settle_ms / 1000.0)
+                        settle_ms_actual = (time.perf_counter() - t_settle0) * 1000.0
 
                 post_frame: ScreenFrame | None = None
                 post_frame_fresh = True
+                capture_ms_actual = 0.0
                 if had_gui_action and not (is_pure_wait and self._live_stream_frames):
+                    t_cap0 = time.perf_counter()
                     if is_pure_wait:
                         post_frame = self._capture_if_enabled(f"after_step_{step}")
                     else:
@@ -1399,6 +1423,7 @@ class SkyDiveRuntime:
                             f"after_step_{step}",
                             fresh_after=time.time(),
                         )
+                    capture_ms_actual = (time.perf_counter() - t_cap0) * 1000.0
                 if had_gui_action and not is_pure_wait and not post_frame_fresh:
                     post_action_stale_note = (
                         "IMPORTANT: the post-action screenshot above could NOT be confirmed as fresh "
@@ -1406,13 +1431,33 @@ class SkyDiveRuntime:
                         "such as pressing space or clicking play/pause; emit `wait 600` and re-check first.\n"
                     )
                 marker_pt: tuple[int, int] | None = None
-                if post_frame is not None and had_gui_action and not is_pure_wait:
+                if (
+                    post_frame is not None
+                    and had_gui_action
+                    and not is_pure_wait
+                    and self.cfg.agent.annotate_pointer_marker
+                ):
+                    t_ann0 = time.perf_counter()
                     post_frame, marker_pt = self._annotate_pointer_marker(
                         post_frame,
                         step_results,
                         coord_space=self.cfg.agent.coord_space,
                     )
+                    capture_ms_actual += (time.perf_counter() - t_ann0) * 1000.0
                 burst_action_results.extend(step_results)
+
+                decode_ms_val = getattr(self.llm, "last_decode_ms", None)
+                exec_ms_val = sum(float(r.elapsed_ms or 0.0) for r in step_results)
+                step_latency: dict[str, Any] = {
+                    "step": step,
+                    "ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
+                    "decode_ms": round(float(decode_ms_val), 1) if decode_ms_val is not None else None,
+                    "exec_ms": round(exec_ms_val, 1),
+                    "settle_ms": round(settle_ms_actual, 1),
+                    "capture_ms": round(capture_ms_actual, 1),
+                    "total_step_ms": round((time.perf_counter() - step_t0) * 1000.0, 1),
+                }
+                self._last_step_latency = step_latency
 
                 step_signature = "|".join(r.command.raw.strip().lower() for r in step_results)
                 if is_pure_wait:
@@ -1458,30 +1503,44 @@ class SkyDiveRuntime:
                     all_steps.append({
                         "step": step,
                         "fast_ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
+                        "latency_ms": dict(step_latency),
                         "fast_usage": fast_usage,
                         "actions": [r.to_dict() for r in step_results],
                         "reflection": None,
                     })
                     continue
 
-                # Smart reflection policy:
-                #   - A successful overlay-only turn is complete even in always-reflect mode.
-                #   - For ANY task that executed GUI actions (or had errors/loops/empty stop), ALWAYS call
-                #     the Slow Planner/Verifier once the fast loop stops so complex tasks never end prematurely!
+                # Reflection policy:
+                #   - "always": verify every real user task with slow model.
+                #   - "smart" : verify GUI tasks; skip slow only for pure non-GUI Q&A / overlay turns.
+                #   - "turbo" : skip slow reflection when fast executor cleanly finishes with `done`
+                #               and zero errors/loops/escalates (saves 1-4s per completed GUI task!).
                 had_error = any(not r.ok for r in burst_action_results)
                 hit_burst_cap = (burst_steps >= max(1, self.cfg.agent.fast_burst_max_steps)) and not fast_emitted_done
                 empty_stop = not step_results
                 fast_gave_up_noop = (not has_real_action) and (not proactive_watch)
-                needs_reflect = (
-                    self.cfg.agent.reflect_mode.lower() == "always"
-                    or any_gui_executed_in_task
-                    or fast_escalated
-                    or fast_gave_up_noop
-                    or had_error
-                    or repeated_same_action
-                    or hit_burst_cap
-                    or empty_stop
-                )
+                rmode = self.cfg.agent.reflect_mode.lower()
+                if rmode == "turbo":
+                    needs_reflect = (
+                        fast_escalated
+                        or fast_gave_up_noop
+                        or had_error
+                        or repeated_same_action
+                        or hit_burst_cap
+                        or empty_stop
+                        or (any_gui_executed_in_task and not fast_emitted_done)
+                    )
+                else:
+                    needs_reflect = (
+                        rmode == "always"
+                        or any_gui_executed_in_task
+                        or fast_escalated
+                        or fast_gave_up_noop
+                        or had_error
+                        or repeated_same_action
+                        or hit_burst_cap
+                        or empty_stop
+                    )
 
                 # ScreenCaptureKit excludes our HUD, so the reflector cannot verify it visually.
                 if (
@@ -1534,6 +1593,7 @@ class SkyDiveRuntime:
                     all_steps.append({
                         "step": step,
                         "fast_ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
+                        "latency_ms": dict(step_latency),
                         "fast_usage": fast_usage,
                         "actions": [r.to_dict() for r in step_results],
                         "reflection": None,
@@ -1826,7 +1886,13 @@ class SkyDiveRuntime:
                 "context": self.memory.stats(),
             }
             if acted_any:
-                await self._emit("task.completed", status=final_status, goal=goal, total_steps=step)
+                await self._emit(
+                    "task.completed",
+                    status=final_status,
+                    goal=goal,
+                    total_steps=step,
+                    latency_ms=dict(self._last_step_latency) if self._last_step_latency else None,
+                )
             return result
         except asyncio.CancelledError:
             raise

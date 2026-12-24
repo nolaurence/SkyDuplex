@@ -69,11 +69,14 @@ class UnifiedDualModeLLM:
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(
             timeout=httpx.Timeout(cfg.timeout_s, connect=10.0),
+            limits=httpx.Limits(max_keepalive_connections=16, max_connections=32, keepalive_expiry=120.0),
         )
         self.last_usage: dict[str, Any] = {}
         self.last_ttft_ms: float | None = None
+        self.last_decode_ms: float | None = None
         self._dedup_checked: bool = False
         self._dedup_enabled: bool = False
+        self._dedup_probe_task: Any | None = None
         self._uploaded_img_keys: set[str] = set()
         self._fallback_active: bool = False
 
@@ -115,18 +118,31 @@ class UnifiedDualModeLLM:
         b = self.cfg.base_url.rstrip("/")
         return b[:-3] if b.endswith("/v1") else b
 
-    async def _ensure_dedup_probe(self) -> bool:
-        if self._dedup_checked:
-            return self._dedup_enabled
-        self._dedup_checked = True
+    async def _run_dedup_probe(self) -> bool:
         try:
-            resp = await self._client.get(f"{self._base_root()}/_dedup_health", timeout=1.5)
+            resp = await self._client.get(f"{self._base_root()}/_dedup_health", timeout=0.45)
             if resp.status_code == 200 and resp.json().get("image_dedup") is True:
                 self._dedup_enabled = True
                 print(f"[LLM] Image-dedup proxy detected at {self._base_root()} (1x upload per frame)", flush=True)
         except Exception:
             self._dedup_enabled = False
         return self._dedup_enabled
+
+    async def _ensure_dedup_probe(self, *, non_blocking: bool = True) -> bool:
+        """Probe optional image-dedup proxy without stalling the first fast-action TTFT."""
+        if self._dedup_checked:
+            return self._dedup_enabled
+        self._dedup_checked = True
+        if non_blocking:
+            import asyncio
+
+            try:
+                loop = asyncio.get_running_loop()
+                self._dedup_probe_task = loop.create_task(self._run_dedup_probe())
+            except RuntimeError:
+                pass
+            return self._dedup_enabled
+        return await self._run_dedup_probe()
 
     def _compress_images(self, messages: list[dict[str, Any]], *, force_upload_keys: set[str] | None = None) -> tuple[list[dict[str, Any]], list[str]]:
         """Replace previously uploaded base64 screenshots with `cache://<sha256>` references."""
@@ -230,7 +246,9 @@ class UnifiedDualModeLLM:
         await self._ensure_dedup_probe()
         self.last_usage = {}
         self.last_ttft_ms = None
+        self.last_decode_ms = None
         t0 = time.perf_counter()
+        t_first_tok: float | None = None
 
         force_keys: set[str] | None = None
         for attempt in range(3):
@@ -277,9 +295,12 @@ class UnifiedDualModeLLM:
                         content = delta.get("content")
                         if content:
                             if self.last_ttft_ms is None:
-                                self.last_ttft_ms = (time.perf_counter() - t0) * 1000.0
+                                t_first_tok = time.perf_counter()
+                                self.last_ttft_ms = (t_first_tok - t0) * 1000.0
                             yielded_any = True
                             yield content
+                    if t_first_tok is not None:
+                        self.last_decode_ms = (time.perf_counter() - t_first_tok) * 1000.0
                     break
             except (httpx.ConnectError, httpx.ConnectTimeout, httpx.RemoteProtocolError, httpx.ReadTimeout) as exc:
                 if not yielded_any and self._activate_fallback(type(exc).__name__):
@@ -429,6 +450,8 @@ class UnifiedDualModeLLM:
             self._uploaded_img_keys.clear()
 
     async def aclose(self) -> None:
+        if self._dedup_probe_task is not None and not self._dedup_probe_task.done():
+            self._dedup_probe_task.cancel()
         await self.release_remote_session()
         if self._owns_client:
             await self._client.aclose()

@@ -159,7 +159,7 @@ class ASRConfig:
 class AgentConfig:
     max_steps_per_task: int = 36
     fast_burst_max_steps: int = 12  # Fast closed-loop steps before escalating to slow planner/verifier
-    reflect_mode: str = "smart"  # "smart" (skip slow only for pure non-GUI Q&A; ALWAYS verify GUI tasks) | "always"
+    reflect_mode: str = "smart"  # "smart" (verify GUI tasks) | "always" | "turbo" (skip slow on clean fast `done`)
     coord_space: str = "pixel"  # "pixel" (native WxH screenshot pixels) | "normalized" (0..1000)
     device_target: str = "auto"  # "auto" (macos/windows/linux host) | "macos" | "windows" | "linux" | "android" ("phone")
     adb_serial: str = ""  # Optional Android ADB device serial (e.g. "emulator-5554" or "192.168.1.20:5555")
@@ -167,6 +167,8 @@ class AgentConfig:
     dry_run: bool = True
     virtual_cursor: bool = True  # Show smooth click-through AI virtual pointer overlay on desktop shells
     post_action_settle_ms: int = 250
+    adaptive_settle_ms: bool = True  # Cap settle sleep to <=60ms for atomic clicks/keys/scrolls
+    annotate_pointer_marker: bool = True  # Draw red crosshair on post-action JPEG (set False to skip re-encode)
     post_action_fresh_timeout_ms: int = 400
     auto_capture_screen: bool = False
     # Continuous visual screen-change trigger (audio + vision dual-driven)
@@ -304,6 +306,14 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.asr.api_key_value = v
     if v := os.environ.get("SKYDIVE_DS_DRY_RUN"):
         cfg.agent.dry_run = v.lower() in {"1", "true", "yes", "on"}
+    if v := os.environ.get("SKYDIVE_REFLECT_MODE"):
+        mode_v = v.strip().lower()
+        if mode_v in ("always", "smart", "turbo"):
+            cfg.agent.reflect_mode = mode_v
+    if v := os.environ.get("SKYDIVE_ADAPTIVE_SETTLE"):
+        cfg.agent.adaptive_settle_ms = v.lower() in {"1", "true", "yes", "on"}
+    if v := os.environ.get("SKYDIVE_ANNOTATE_POINTER"):
+        cfg.agent.annotate_pointer_marker = v.lower() in {"1", "true", "yes", "on"}
     if v := (os.environ.get("SKYDIVE_TARGET") or os.environ.get("SKYDIVE_DEVICE_TARGET")):
         cfg.agent.device_target = v.strip().lower()
     if v := (os.environ.get("SKYDIVE_ADB_SERIAL") or os.environ.get("ANDROID_SERIAL")):

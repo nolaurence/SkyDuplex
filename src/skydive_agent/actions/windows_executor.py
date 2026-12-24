@@ -19,6 +19,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import webbrowser
 from pathlib import Path
@@ -835,18 +836,71 @@ def recent_synthetic_esc(window_s: float = 0.20) -> bool:
     return (time.monotonic() - _LAST_SYNTHETIC_ESC_AT) <= window_s
 
 
+_TLS_CAPTURE = threading.local()
+_DXGI_CAMERA: Any | None = None
+_DXGI_INIT_ATTEMPTED: bool = False
+
+
+def _try_capture_dxgi() -> Image.Image | None:
+    """Optional DXGI Desktop Duplication fast path (~2–5ms) via `bettercam` or `dxcam` when installed."""
+    global _DXGI_CAMERA, _DXGI_INIT_ATTEMPTED
+    if sys.platform != "win32":
+        return None
+    backend = os.environ.get("SKYDIVE_WIN_CAPTURE_BACKEND", "auto").strip().lower()
+    if backend in ("mss", "gdi"):
+        return None
+    if not _DXGI_INIT_ATTEMPTED:
+        _DXGI_INIT_ATTEMPTED = True
+        for mod_name in ("bettercam", "dxcam"):
+            try:
+                mod = __import__(mod_name)
+                cam = mod.create(output_color="RGB")
+                if cam is not None:
+                    _DXGI_CAMERA = cam
+                    break
+            except Exception:
+                continue
+    if _DXGI_CAMERA is None:
+        return None
+    try:
+        arr = _DXGI_CAMERA.grab()
+        if arr is not None:
+            return Image.fromarray(arr, mode="RGB")
+    except Exception:
+        return None
+    return None
+
+
+def _get_thread_mss(mss_ctor: Any) -> Any:
+    """Reuse one `mss` capture context per thread (auto-invalidates if `mss_ctor` changes in tests)."""
+    cached_id = getattr(_TLS_CAPTURE, "mss_ctor_id", None)
+    cached_sct = getattr(_TLS_CAPTURE, "mss_sct", None)
+    if cached_sct is not None and cached_id == id(mss_ctor):
+        return cached_sct
+    if cached_sct is not None:
+        try:
+            cached_sct.close()
+        except Exception:
+            pass
+    sct = mss_ctor()
+    _TLS_CAPTURE.mss_ctor_id = id(mss_ctor)
+    _TLS_CAPTURE.mss_sct = sct
+    return sct
+
+
 def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq: int = 0) -> ScreenFrame:
-    """Capture the primary Windows display via `mss` (if installed) or native Win32 GDI `BitBlt`."""
+    """Capture the primary Windows display via optional DXGI (`bettercam`/`dxcam`), cached `mss`, or GDI `BitBlt`."""
     if sys.platform != "win32" and os.environ.get("MINISKYDIVE_ALLOW_MSS_SIM") != "1":
         raise RuntimeError("capture_windows_screen is only available on Windows")
     enable_windows_dpi_awareness()
 
-    rgb: Image.Image | None = None
-    try:
-        import mss  # type: ignore[import-not-found]
+    rgb: Image.Image | None = _try_capture_dxgi()
+    if rgb is None:
+        try:
+            import mss  # type: ignore[import-not-found]
 
-        mss_ctor = getattr(mss, "MSS", mss.mss)
-        with mss_ctor() as sct:
+            mss_ctor = getattr(mss, "MSS", mss.mss)
+            sct = _get_thread_mss(mss_ctor)
             if len(sct.monitors) > 1:
                 mon = next(
                     (m for m in sct.monitors[1:] if int(m.get("left", 0)) == 0 and int(m.get("top", 0)) == 0),
@@ -856,8 +910,11 @@ def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq:
                 mon = sct.monitors[0]
             raw = sct.grab(mon)
             rgb = Image.frombytes("RGB", raw.size, raw.bgra, "raw", "BGRX")
-    except Exception:
-        rgb = None
+        except Exception:
+            # Invalidate cached handle on transient display/session change so next call recovers cleanly
+            _TLS_CAPTURE.mss_sct = None
+            _TLS_CAPTURE.mss_ctor_id = None
+            rgb = None
 
     if rgb is None:
         _, _, w, h = get_windows_primary_bounds()
@@ -912,7 +969,8 @@ def capture_windows_screen(*, max_edge: int = 1280, jpeg_quality: int = 65, seq:
         out_w, out_h = pw, ph
 
     out_buf = io.BytesIO()
-    rgb.save(out_buf, format="JPEG", quality=max(20, min(95, int(jpeg_quality))), optimize=True)
+    # Single-pass JPEG (skip `optimize=True` two-pass Huffman scan) cuts encode time ~2x
+    rgb.save(out_buf, format="JPEG", quality=max(20, min(95, int(jpeg_quality))))
     return ScreenFrame(jpeg_bytes=out_buf.getvalue(), width=out_w, height=out_h, seq=seq)
 
 

@@ -1,4 +1,4 @@
-import { ChildProcess, spawn } from "node:child_process";
+import { ChildProcess, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import type { SidecarHealth } from "../shared/protocol";
@@ -205,41 +205,96 @@ export class SidecarManager {
     return this.start();
   }
 
+  stopSync(): void {
+    this.stopping = true;
+    const child = this.proc;
+    this.proc = null;
+    const pid = child?.pid;
+    if (pid) {
+      if (process.platform === "win32") {
+        try {
+          spawnSync("taskkill", ["/F", "/T", "/PID", String(pid)], {
+            stdio: "ignore",
+            timeout: 4000,
+            windowsHide: true,
+          });
+        } catch {
+          // ignore
+        }
+      } else {
+        try {
+          child?.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+      }
+    }
+  }
+
   async stop(): Promise<void> {
     this.stopping = true;
     if (this.managed) {
+      const ctrl = new AbortController();
+      const t = setTimeout(() => ctrl.abort(), 2200);
       try {
         await fetch(`${this.baseUrl}/v1/shutdown`, {
           method: "POST",
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({ force: true }),
+          signal: ctrl.signal,
         });
       } catch {
-        // fallback to process termination
+        // fallback to process-tree termination
+      } finally {
+        clearTimeout(t);
       }
     }
     const child = this.proc;
     this.proc = null;
     if (child && !child.killed) {
-      try {
-        child.kill("SIGTERM");
-      } catch {
-        // ignore
-      }
-      await new Promise<void>((resolve) => {
-        const timer = setTimeout(() => {
-          try {
-            child.kill("SIGKILL");
-          } catch {
-            // ignore
-          }
-          resolve();
-        }, 2500);
-        child.once("exit", () => {
-          clearTimeout(timer);
-          resolve();
+      const pid = child.pid;
+      if (process.platform === "win32" && pid) {
+        // Wait briefly for graceful `/v1/shutdown` exit, then force-kill the ENTIRE process tree
+        // (`python.exe` + child `llama-omni-server.exe` / `llama-server.exe`) so zero VRAM leaks.
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            try {
+              spawnSync("taskkill", ["/F", "/T", "/PID", String(pid)], {
+                stdio: "ignore",
+                timeout: 4000,
+                windowsHide: true,
+              });
+            } catch {
+              // ignore
+            }
+            resolve();
+          }, 1200);
+          child.once("exit", () => {
+            clearTimeout(timer);
+            resolve();
+          });
         });
-      });
+      } else {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          // ignore
+        }
+        await new Promise<void>((resolve) => {
+          const timer = setTimeout(() => {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+            resolve();
+          }, 2500);
+          child.once("exit", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
     }
     this.emitStatus("stopped", false);
   }

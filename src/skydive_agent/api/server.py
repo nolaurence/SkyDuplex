@@ -787,6 +787,12 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                 status_code=409,
             )
 
+        # Stop any running local llama-omni-server / llama-server immediately so Windows never leaks VRAM!
+        try:
+            await model_manager.stop_server()
+        except Exception:
+            model_manager.stop_server_sync()
+
         hook = getattr(app.state, "shutdown_hook", None)
         if callable(hook):
             hook()

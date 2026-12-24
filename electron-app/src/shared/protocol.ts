@@ -234,6 +234,12 @@ export interface LocalModelEntry {
     ok?: boolean;
     status?: "starting" | "loading" | "ready" | "error";
     device?: string;
+    progress?: number;
+    stage?: string;
+    elapsedSec?: number;
+    layersLoaded?: number | null;
+    layersTotal?: number | null;
+    logLine?: string;
     vramUsedGb?: number;
     ttsEnabled?: boolean;
     error?: string | null;

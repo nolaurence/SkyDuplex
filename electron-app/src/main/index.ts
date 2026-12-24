@@ -257,23 +257,68 @@ if (!gotLock) {
     });
 
     windows.createCursorOverlay();
-    windows.createFloatingBar();
+    const barWin = windows.createFloatingBar();
+    barWin.on("closed", () => {
+      if (!isQuitting) {
+        app.quit();
+      }
+    });
 
     // Start Python Sidecar asynchronously so UI renders immediately
     void sidecar.start();
   });
 
-  app.on("before-quit", async () => {
+  let isQuitting = false;
+  let cleanupDone = false;
+
+  app.on("before-quit", (event) => {
+    if (cleanupDone) {
+      return;
+    }
+    event.preventDefault();
+    if (isQuitting) {
+      return;
+    }
+    isQuitting = true;
     unregisterGlobalHotkeys();
     tray?.destroy();
+    tray = null;
     windows?.destroyAll();
     staticServer?.close();
-    if (sidecar) {
-      await sidecar.stop();
+    const stopPromise = sidecar ? sidecar.stop() : Promise.resolve();
+    void stopPromise.finally(() => {
+      cleanupDone = true;
+      app.exit(0);
+    });
+  });
+
+  app.on("will-quit", () => {
+    if (!cleanupDone) {
+      sidecar?.stopSync();
+      cleanupDone = true;
+    }
+  });
+
+  for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+    process.on(sig, () => {
+      if (!cleanupDone) {
+        sidecar?.stopSync();
+        cleanupDone = true;
+      }
+      app.exit(0);
+    });
+  }
+
+  process.on("exit", () => {
+    if (!cleanupDone) {
+      sidecar?.stopSync();
+      cleanupDone = true;
     }
   });
 
   app.on("window-all-closed", () => {
-    // Keep alive in Windows system tray
+    if (!isQuitting) {
+      app.quit();
+    }
   });
 }

@@ -51,6 +51,13 @@ _WAV_IDX_RE = re.compile(r"wav_(\d+)")
 _DEFAULT_LISTEN_PROB_SCALE = 1.12
 _DEFAULT_FORCE_LISTEN_COUNT = 2
 
+# Low-latency streaming & audio defaults (overridable via env vars)
+_DEFAULT_VAD_HANGOVER_MS = 360
+_DEFAULT_VISION_INTERVAL_S = 1.5
+_WAV_POLL_ACTIVE_S = 0.035
+_WAV_POLL_IDLE_S = 0.15
+_STREAM_DELTA_FLUSH_MS = 80.0
+
 _STOP_INTENT_RE = re.compile(
     r"^(?:停|停下|停一下|停下来|别动|别点了|停止|停止操作|取消任务|全部停止|急停|stop|abort|cancel)$",
     re.IGNORECASE,
@@ -134,23 +141,36 @@ def read_wav_as_pcm16_24k_b64(wav_path: Path) -> str | None:
         return None
 
 
+def parse_omni_sse_event(raw_line: str) -> tuple[bool, dict[str, Any] | None]:
+    """Parse a single SSE `data: ...` line.
+
+    Returns `(is_done, event_dict_or_none)` for zero-wait incremental streaming.
+    """
+    s = raw_line.strip()
+    if not s.startswith("data:"):
+        return False, None
+    payload = s[5:].strip()
+    if payload == "[DONE]":
+        return True, None
+    try:
+        ev = json.loads(payload)
+    except json.JSONDecodeError:
+        return False, None
+    if not isinstance(ev, dict):
+        return False, None
+    return False, ev
+
+
 def parse_omni_sse_lines(lines: list[str]) -> dict[str, Any]:
     """Parse SSE `data: {...}` lines returned by `llama-omni-server /v1/stream/decode`."""
     is_listen = True
     end_of_turn = False
     texts: list[str] = []
     for raw_line in lines:
-        s = raw_line.strip()
-        if not s.startswith("data:"):
-            continue
-        payload = s[5:].strip()
-        if payload == "[DONE]":
+        is_done, ev = parse_omni_sse_event(raw_line)
+        if is_done:
             break
-        try:
-            ev = json.loads(payload)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(ev, dict):
+        if ev is None:
             continue
         if "is_listen" in ev:
             is_listen = bool(ev["is_listen"])
@@ -249,13 +269,18 @@ class LocalOmniDuplexBridge:
             # keep a gentle floor + 650ms hangover so spoken CUA commands are never dropped.
             vcfg.speech_dbfs = min(-46.0, float(getattr(vcfg, "speech_dbfs", -38.0)))
             vcfg.silero_threshold = min(0.35, float(getattr(vcfg, "silero_threshold", 0.5)))
-            vcfg.hangover_ms = 650
+            env_hang = os.environ.get("SKYDIVE_OMNI_VAD_HANGOVER_MS")
+            try:
+                vcfg.hangover_ms = max(120, int(env_hang)) if env_hang else _DEFAULT_VAD_HANGOVER_MS
+            except ValueError:
+                vcfg.hangover_ms = _DEFAULT_VAD_HANGOVER_MS
             vcfg.streaming_partial = False
             self._vad = make_vad(vcfg)
         self._last_dispatched_intent: tuple[str, float] = ("", 0.0)
         # `trust_env=False` ensures Windows Clash/V2Ray system proxies never hijack 127.0.0.1
         self._client = http_client or httpx.AsyncClient(
             timeout=httpx.Timeout(120.0, connect=8.0),
+            limits=httpx.Limits(max_keepalive_connections=8, max_connections=16, keepalive_expiry=60.0),
             trust_env=False,
         )
         self._temp_dir = Path(tempfile.mkdtemp(prefix="skydive_omni_inputs_"))
@@ -274,7 +299,15 @@ class LocalOmniDuplexBridge:
         self._use_tts = True
         self._ws_send_lock = asyncio.Lock()
         self._last_vision_sent_at = 0.0
-        self._min_vision_interval_s = 2.5
+        self._last_vision_bytes: bytes | None = None
+        env_vis = os.environ.get("SKYDIVE_OMNI_VISION_INTERVAL_S")
+        try:
+            self._min_vision_interval_s = max(0.25, float(env_vis)) if env_vis else _DEFAULT_VISION_INTERVAL_S
+        except ValueError:
+            self._min_vision_interval_s = _DEFAULT_VISION_INTERVAL_S
+        self._decoding_active = False
+        self._emit_loading_events = not self._injected_client
+        self.last_chunk_metrics: dict[str, float] = {}
 
     def _ensure_output_subdirs(self) -> None:
         (self._output_dir / "tts_wav").mkdir(parents=True, exist_ok=True)
@@ -341,6 +374,20 @@ class LocalOmniDuplexBridge:
             return int(resp.status_code), resp.text
         return await asyncio.to_thread(_post_json_stdlib, url, body, timeout_s)
 
+    async def _emit_loading(self, stage: str, progress: float) -> None:
+        if not self._emit_loading_events:
+            return
+        try:
+            await self._send_ws(
+                {
+                    "type": "session.loading",
+                    "stage": stage,
+                    "progress": round(max(0.0, min(1.0, float(progress))), 3),
+                }
+            )
+        except Exception:
+            pass
+
     async def _omni_init_or_reset(
         self,
         *,
@@ -352,8 +399,10 @@ class LocalOmniDuplexBridge:
         self._use_tts = use_tts
         self._chunk_cnt = 0
         self._seen_wavs.clear()
+        self._last_vision_bytes = None
         self._reset_output_dir()
 
+        await self._emit_loading("等待本地全双工引擎 /health 就绪...", 0.15)
         await self._wait_server_healthy()
 
         tts_bin_dir = self.model_dir / "tts"
@@ -378,6 +427,7 @@ class LocalOmniDuplexBridge:
 
         already_inited = bool(self._shared.get("initialized"))
         if not already_inited:
+            await self._emit_loading("正在将视觉 / 语音与 TTS 模块加载到显存（首次需 10–30 秒）...", 0.45)
             req_body: dict[str, Any] = {
                 "media_type": 2,
                 "use_tts": bool(use_tts and tts_bin_dir.is_dir()),
@@ -407,6 +457,7 @@ class LocalOmniDuplexBridge:
                     last_code = 599
                     last_text = str(exc)
                 if attempt < 2:
+                    await self._emit_loading(f"显存初始化重试中（第 {attempt + 2}/3 次）...", 0.55)
                     await asyncio.sleep(2.0)
 
             if not self._shared.get("initialized"):
@@ -415,6 +466,7 @@ class LocalOmniDuplexBridge:
             # Per Comni cpp_backend.py: `omni_init` uses default sampling; push `listen_prob_scale`
             # via `update_session_config` right after init so the model doesn't cut user speech too early.
             if not self._injected_client:
+                await self._emit_loading("正在应用全双工轮次参数与参考音色...", 0.85)
                 upd_init: dict[str, Any] = {
                     "media_type": 2,
                     "duplex_mode": True,
@@ -431,8 +483,9 @@ class LocalOmniDuplexBridge:
                     pass
         else:
             # Lightweight session reset: break + update_session_config (NEVER re-call omni_init on same process!)
+            await self._emit_loading("正在重置全双工会话上下文...", 0.7)
             await self._send_break("session_reset")
-            await asyncio.sleep(0.1)
+            await asyncio.sleep(0.05)
             upd_body: dict[str, Any] = {
                 "media_type": 2,
                 "duplex_mode": True,
@@ -447,6 +500,7 @@ class LocalOmniDuplexBridge:
             if code != 200:
                 raise RuntimeError(f"llama-omni-server 会话重置失败 (HTTP {code}): {text[:240]}")
 
+        await self._emit_loading("全双工模型已就绪", 1.0)
         self._initialized = True
 
     def _find_tts_wav_dirs(self) -> list[Path]:
@@ -492,7 +546,14 @@ class LocalOmniDuplexBridge:
                     b64_list.append(b64)
         return b64_list
 
-    async def _step_chunk(self, pcm16_1s: bytes, frame_jpeg: bytes | None) -> list[dict[str, Any]]:
+    async def _step_chunk(
+        self,
+        pcm16_1s: bytes,
+        frame_jpeg: bytes | None,
+        *,
+        on_event: Any | None = None,
+    ) -> list[dict[str, Any]]:
+        t_start = time.perf_counter()
         cnt = self._chunk_cnt
         self._chunk_cnt += 1
 
@@ -500,21 +561,34 @@ class LocalOmniDuplexBridge:
         img_path_str = ""
         img_path: Path | None = None
         now_t = asyncio.get_running_loop().time()
-        if frame_jpeg and (now_t - self._last_vision_sent_at >= self._min_vision_interval_s):
+        if (
+            frame_jpeg
+            and frame_jpeg != self._last_vision_bytes
+            and (now_t - self._last_vision_sent_at >= self._min_vision_interval_s)
+        ):
             try:
                 img_path = self._temp_dir / f"duplex_{cnt}.jpg"
                 with Image.open(io.BytesIO(frame_jpeg)) as im:
                     rgb = im.convert("RGB")
                     # Match MiniCPM-o native 448px vision encoder input so max_slice_nums=0 encodes in 1 chunk (~160ms)
                     rgb.thumbnail((448, 448), Image.Resampling.BILINEAR)
-                    rgb.save(img_path, format="JPEG", quality=80)
+                    rgb.save(img_path, format="JPEG", quality=75)
                 img_path_str = str(img_path)
                 self._last_vision_sent_at = now_t
+                self._last_vision_bytes = frame_jpeg
             except Exception:
                 img_path = None
                 img_path_str = ""
 
+        emitted_events: list[dict[str, Any]] = []
+
+        async def _emit(ev: dict[str, Any]) -> None:
+            emitted_events.append(ev)
+            if on_event is not None:
+                await on_event(ev)
+
         try:
+            t_prefill_0 = time.perf_counter()
             prefill_body: dict[str, Any] = {
                 "audio_path_prefix": str(wav_path),
                 "img_path_prefix": img_path_str,
@@ -524,50 +598,123 @@ class LocalOmniDuplexBridge:
             p_resp = await self._client.post(f"{self.server_base_url}/v1/stream/prefill", json=prefill_body, timeout=45.0)
             if p_resp.status_code != 200:
                 raise RuntimeError(f"prefill 失败 (HTTP {p_resp.status_code}): {p_resp.text[:200]}")
+            prefill_ms = (time.perf_counter() - t_prefill_0) * 1000.0
 
-            d_resp = await self._client.post(
-                f"{self.server_base_url}/v1/stream/decode",
-                json={"stream": True, "length_penalty": 1.1},
-                timeout=120.0,
-            )
-            if d_resp.status_code != 200:
-                raise RuntimeError(f"decode 失败 (HTTP {d_resp.status_code}): {d_resp.text[:200]}")
+            t_dec_0 = time.perf_counter()
+            ttft_ms: float | None = None
+            is_listen = True
+            end_of_turn = False
+            raw_text_parts: list[str] = []
+            emitted_tool_count = 0
+            streamed_text_len = 0
 
-            parsed = parse_omni_sse_lines(d_resp.text.splitlines())
+            self._decoding_active = True
+            try:
+                async with self._client.stream(
+                    "POST",
+                    f"{self.server_base_url}/v1/stream/decode",
+                    json={"stream": True, "length_penalty": 1.1},
+                    timeout=120.0,
+                ) as d_resp:
+                    if d_resp.status_code != 200:
+                        err_body = (await d_resp.aread()).decode("utf-8", errors="replace")[:200]
+                        raise RuntimeError(f"decode 失败 (HTTP {d_resp.status_code}): {err_body}")
+                    async for raw_line in d_resp.aiter_lines():
+                        is_done, ev = parse_omni_sse_event(raw_line)
+                        if is_done:
+                            break
+                        if ev is None:
+                            continue
+                        if "is_listen" in ev:
+                            is_listen = bool(ev["is_listen"])
+                        if "end_of_turn" in ev:
+                            end_of_turn = bool(ev["end_of_turn"])
+                        piece = ""
+                        if isinstance(ev.get("text"), str) and ev["text"]:
+                            piece = ev["text"]
+                        elif isinstance(ev.get("content"), str) and ev["content"]:
+                            piece = ev["content"]
+                        if piece:
+                            if ttft_ms is None:
+                                ttft_ms = (time.perf_counter() - t_dec_0) * 1000.0
+                            raw_text_parts.append(piece)
+                            accum = "".join(raw_text_parts)
+                            # Dispatch completed `<tool>...</tool>` calls immediately without waiting for stream end!
+                            tcs = extract_tool_calls(accum)
+                            while emitted_tool_count < len(tcs):
+                                await _emit({"type": "tool_call", **tcs[emitted_tool_count]})
+                                emitted_tool_count += 1
+                            # Stream live incremental text deltas on real slow responses (>80ms before EOT),
+                            # while keeping fast single-tick replies coalesced cleanly into `response.done`.
+                            if (
+                                not end_of_turn
+                                and "<tool" not in accum[streamed_text_len:].lower()
+                                and ((time.perf_counter() - t_dec_0) * 1000.0) >= _STREAM_DELTA_FLUSH_MS
+                            ):
+                                clean_so_far = _TOOL_TAG_RE.sub("", accum).strip()
+                                if len(clean_so_far) > streamed_text_len:
+                                    delta_txt = clean_so_far[streamed_text_len:]
+                                    streamed_text_len = len(clean_so_far)
+                                    await _emit(
+                                        {
+                                            "type": "response.output.delta",
+                                            "kind": "listen" if is_listen else "speak",
+                                            "text": delta_txt,
+                                            "audio": None,
+                                            "end_of_turn": False,
+                                        }
+                                    )
+            finally:
+                self._decoding_active = False
+
+            decode_ms = (time.perf_counter() - t_dec_0) * 1000.0
             new_audio_b64s = self._collect_new_wav_chunks() if self._use_tts else []
 
-            events: list[dict[str, Any]] = []
-            raw_text = str(parsed["text"] or "")
-            for tc in extract_tool_calls(raw_text):
-                events.append({"type": "tool_call", **tc})
+            raw_text = "".join(raw_text_parts)
+            tcs_final = extract_tool_calls(raw_text)
+            while emitted_tool_count < len(tcs_final):
+                await _emit({"type": "tool_call", **tcs_final[emitted_tool_count]})
+                emitted_tool_count += 1
 
             clean_text = _TOOL_TAG_RE.sub("", raw_text).strip()
-            ev_type = "response.done" if parsed["end_of_turn"] else "response.output.delta"
-            kind = "listen" if parsed["is_listen"] else "speak"
+            remaining_text = clean_text[streamed_text_len:] if streamed_text_len < len(clean_text) else ""
+            ev_type = "response.done" if end_of_turn else "response.output.delta"
+            kind = "listen" if is_listen else "speak"
+            total_ms = (time.perf_counter() - t_start) * 1000.0
+            self.last_chunk_metrics = {
+                "prefill_ms": round(prefill_ms, 1),
+                "ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else round(decode_ms, 1),
+                "decode_ms": round(decode_ms, 1),
+                "total_ms": round(total_ms, 1),
+            }
 
             if new_audio_b64s:
                 for idx, aud_b64 in enumerate(new_audio_b64s):
-                    events.append(
-                        {
-                            "type": ev_type if idx == len(new_audio_b64s) - 1 else "response.output.delta",
-                            "kind": kind,
-                            "text": clean_text if idx == 0 else "",
-                            "audio": aud_b64,
-                            "end_of_turn": parsed["end_of_turn"] if idx == len(new_audio_b64s) - 1 else False,
-                        }
-                    )
+                    is_last = idx == len(new_audio_b64s) - 1
+                    payload: dict[str, Any] = {
+                        "type": ev_type if is_last else "response.output.delta",
+                        "kind": kind,
+                        "text": remaining_text if idx == 0 else "",
+                        "audio": aud_b64,
+                        "end_of_turn": end_of_turn if is_last else False,
+                    }
+                    if is_last:
+                        payload["metrics"] = dict(self.last_chunk_metrics)
+                    await _emit(payload)
             else:
-                events.append(
+                await _emit(
                     {
                         "type": ev_type,
                         "kind": kind,
-                        "text": clean_text,
+                        "text": remaining_text,
                         "audio": None,
-                        "end_of_turn": parsed["end_of_turn"],
+                        "end_of_turn": end_of_turn,
+                        "metrics": dict(self.last_chunk_metrics),
                     }
                 )
-            return events
+            return emitted_events
         finally:
+            self._decoding_active = False
             wav_path.unlink(missing_ok=True)
             if img_path is not None:
                 img_path.unlink(missing_ok=True)
@@ -604,9 +751,7 @@ class LocalOmniDuplexBridge:
                         del pcm_buf[:_CHUNK_BYTES_1S]
                         frame_in = latest_frame_jpeg
                         latest_frame_jpeg = None
-                        events = await self._step_chunk(chunk, frame_in)
-                        for ev in events:
-                            await self._send_ws(ev)
+                        await self._step_chunk(chunk, frame_in, on_event=self._send_ws)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -621,7 +766,8 @@ class LocalOmniDuplexBridge:
             """Stream newly synthesized 24kHz TTS WAV chunks to Electron as soon as C++ writes them."""
             try:
                 while not stop_event.is_set():
-                    await asyncio.sleep(0.15)
+                    poll_s = _WAV_POLL_ACTIVE_S if self._decoding_active else _WAV_POLL_IDLE_S
+                    await asyncio.sleep(poll_s)
                     if not (self._initialized and self._use_tts):
                         continue
                     new_auds = self._collect_new_wav_chunks()

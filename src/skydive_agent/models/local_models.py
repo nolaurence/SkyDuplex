@@ -12,13 +12,17 @@ Built-in GGUF catalog:
 from __future__ import annotations
 
 import asyncio
+import atexit
+import ctypes
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import threading
 import time
+import urllib.error
 import urllib.request
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -31,6 +35,169 @@ from .llama_omni_runner import (
     locate_gguf_artifacts,
     pick_best_cuda_gpu,
 )
+
+_OFFLOAD_LAYERS_RE = re.compile(r"offloaded\s+(\d+)\s*/\s*(\d+)\s+layers", re.IGNORECASE)
+_TENSOR_LOAD_RE = re.compile(r"(?:load_tensors|llm_load_tensors|loading model tensors)", re.IGNORECASE)
+_DEVICE_INIT_RE = re.compile(r"(?:using device|ggml_cuda_init|found\s+\d+\s+CUDA|Vulkan\d*)", re.IGNORECASE)
+_KV_ALLOC_RE = re.compile(r"(?:kv_cache|kv self size|compute buffer|llama_new_context|graph_reserve)", re.IGNORECASE)
+_MM_TTS_RE = re.compile(r"(?:vpm|apm|mmproj|clip_model_load|token2wav|tts_model|omni_init|whisper|siglip)", re.IGNORECASE)
+_HTTP_LISTEN_RE = re.compile(r"(?:HTTP server is listening|server is listening on|all slots are idle)", re.IGNORECASE)
+_FATAL_ERR_RE = re.compile(r"(?:out of memory|cudaMalloc failed|failed to load model|invalid gguf|abort\(\))", re.IGNORECASE)
+
+
+def parse_llama_load_progress(
+    line: str,
+    *,
+    current_progress: float = 0.08,
+    current_stage: str = "正在启动 C++ 推理引擎...",
+) -> tuple[float, str, int | None, int | None, str | None]:
+    """Extract monotonic `(progress, stage, layers_loaded, layers_total, fatal_error)` from llama.cpp stdout."""
+    s = (line or "").strip()
+    if not s:
+        return current_progress, current_stage, None, None, None
+
+    if _FATAL_ERR_RE.search(s):
+        return current_progress, f"加载异常：{s[:120]}", None, None, s[:220]
+
+    if m := _OFFLOAD_LAYERS_RE.search(s):
+        loaded = int(m.group(1))
+        total = max(1, int(m.group(2)))
+        ratio = max(0.0, min(1.0, loaded / float(total)))
+        prog = max(current_progress, 0.22 + 0.48 * ratio)
+        return prog, f"正在将模型权重写入显存（{loaded}/{total} 层）...", loaded, total, None
+
+    if _HTTP_LISTEN_RE.search(s):
+        return max(current_progress, 0.94), "推理服务端口已监听，等待健康检查就绪...", None, None, None
+
+    if _MM_TTS_RE.search(s):
+        return max(current_progress, 0.84), "正在加载视觉 / 语音与 TTS 模块到显存...", None, None, None
+
+    if _KV_ALLOC_RE.search(s):
+        return max(current_progress, 0.75), "正在分配 KV Cache 与显存计算缓冲区...", None, None, None
+
+    if _TENSOR_LOAD_RE.search(s):
+        return max(current_progress, 0.35), "正在读取 GGUF 权重张量到显存...", None, None, None
+
+    if _DEVICE_INIT_RE.search(s):
+        return max(current_progress, 0.18), "正在初始化 GPU（CUDA / Vulkan）设备...", None, None, None
+
+    # llama.cpp prints progress dots (`.....`) while reading tensors
+    if len(s) >= 2 and set(s) <= {"."}:
+        bumped = min(0.72, max(current_progress, 0.25) + 0.04)
+        return bumped, "正在持续读取 GGUF 模型权重到显存...", None, None, None
+
+    return current_progress, current_stage, None, None, None
+
+
+class _Win32KillOnCloseJob:
+    """Windows Kernel Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+
+    Guarantees child processes (`llama-omni-server.exe` / `llama-server.exe`) are immediately
+    terminated by the OS kernel whenever Python exits, crashes, or the `.bat` console window closes.
+    """
+
+    _JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+    _JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+    _PROCESS_SET_QUOTA = 0x0100
+    _PROCESS_TERMINATE = 0x0001
+
+    def __init__(self) -> None:
+        self._handle: int | None = None
+        if sys.platform != "win32":
+            return
+        try:
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+            kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+            hjob = kernel32.CreateJobObjectW(None, None)
+            if not hjob:
+                return
+
+            class _IO_COUNTERS(ctypes.Structure):
+                _fields_ = [
+                    ("ReadOperationCount", ctypes.c_uint64),
+                    ("WriteOperationCount", ctypes.c_uint64),
+                    ("OtherOperationCount", ctypes.c_uint64),
+                    ("ReadTransferCount", ctypes.c_uint64),
+                    ("WriteTransferCount", ctypes.c_uint64),
+                    ("OtherTransferCount", ctypes.c_uint64),
+                ]
+
+            class _JOBOBJECT_BASIC_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("PerProcessUserTimeLimit", ctypes.c_int64),
+                    ("PerJobUserTimeLimit", ctypes.c_int64),
+                    ("LimitFlags", ctypes.c_uint32),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t),
+                    ("ActiveProcessLimit", ctypes.c_uint32),
+                    ("Affinity", ctypes.c_size_t),
+                    ("PriorityClass", ctypes.c_uint32),
+                    ("SchedulingClass", ctypes.c_uint32),
+                ]
+
+            class _JOBOBJECT_EXTENDED_LIMIT_INFORMATION(ctypes.Structure):
+                _fields_ = [
+                    ("BasicLimitInformation", _JOBOBJECT_BASIC_LIMIT_INFORMATION),
+                    ("IoInfo", _IO_COUNTERS),
+                    ("ProcessMemoryLimit", ctypes.c_size_t),
+                    ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t),
+                ]
+
+            info = _JOBOBJECT_EXTENDED_LIMIT_INFORMATION()
+            info.BasicLimitInformation.LimitFlags = self._JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            kernel32.SetInformationJobObject.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_int,
+                ctypes.c_void_p,
+                ctypes.c_uint32,
+            ]
+            kernel32.SetInformationJobObject.restype = ctypes.c_int
+            ok = kernel32.SetInformationJobObject(
+                hjob,
+                self._JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                ctypes.byref(info),
+                ctypes.sizeof(info),
+            )
+            if ok:
+                self._handle = int(hjob)
+            else:
+                kernel32.CloseHandle(hjob)
+        except Exception:
+            self._handle = None
+
+    def assign_pid(self, pid: int | None) -> bool:
+        if not pid or not self._handle or sys.platform != "win32":
+            return False
+        try:
+            kernel32 = ctypes.windll.kernel32  # type: ignore[attr-defined]
+            kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
+            kernel32.OpenProcess.restype = ctypes.c_void_p
+            kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+            kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+            kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+            kernel32.CloseHandle.restype = ctypes.c_int
+            hproc = kernel32.OpenProcess(self._PROCESS_SET_QUOTA | self._PROCESS_TERMINATE, 0, int(pid))
+            if not hproc:
+                return False
+            try:
+                return bool(kernel32.AssignProcessToJobObject(ctypes.c_void_p(self._handle), hproc))
+            finally:
+                kernel32.CloseHandle(hproc)
+        except Exception:
+            return False
+
+    def close(self) -> None:
+        if not self._handle or sys.platform != "win32":
+            return
+        try:
+            ctypes.windll.kernel32.CloseHandle(ctypes.c_void_p(self._handle))  # type: ignore[attr-defined]
+        except Exception:
+            pass
+        finally:
+            self._handle = None
 
 
 @dataclass(frozen=True)
@@ -293,6 +460,23 @@ class LocalModelManager:
         self._omni_session_state: dict[str, Any] = {}
         self._server_log_tail: list[str] = []
         self._server_log_task: asyncio.Task[Any] | None = None
+        self._serve_started_at: float = 0.0
+        self._serve_progress: float = 0.0
+        self._serve_stage: str = ""
+        self._serve_layers_loaded: int | None = None
+        self._serve_layers_total: int | None = None
+        self._serve_error: str | None = None
+        self._win_job = _Win32KillOnCloseJob()
+        import weakref
+
+        _self_ref = weakref.ref(self)
+
+        def _atexit_cleanup() -> None:
+            mgr = _self_ref()
+            if mgr is not None:
+                mgr.stop_server_sync()
+
+        atexit.register(_atexit_cleanup)
         self.runtime_mgr = LlamaOmniRuntimeManager(
             runtime_root=runtime_root,
             github_mirror=_load_saved_github_mirror(),
@@ -367,9 +551,50 @@ class LocalModelManager:
             _save_github_mirror(norm)
         return self.list_models()
 
+    def _build_serve_state_payload(
+        self,
+        *,
+        ok: bool,
+        status: str,
+        error: str | None = None,
+    ) -> dict[str, Any]:
+        elapsed_s = round(max(0.0, time.monotonic() - self._serve_started_at), 1) if self._serve_started_at > 0 else 0.0
+        if status == "ready":
+            prog = 1.0
+            stage = "模型已加载到显存，就绪可用"
+        elif status == "error":
+            prog = round(self._serve_progress, 3)
+            stage = self._serve_stage or "模型加载失败"
+        else:
+            # Smooth asymptotic time estimate so the bar never stalls silently between C++ log lines
+            time_hint = min(0.88, 0.10 + 0.78 * (1.0 - (1.0 / (1.0 + elapsed_s / 14.0))))
+            prog = round(max(self._serve_progress, time_hint), 3)
+            stage = self._serve_stage or "正在将 GGUF 模型加载到显存..."
+        return {
+            "ok": ok,
+            "status": status,
+            "device": self._serving_engine or "llama.cpp-omni",
+            "progress": prog,
+            "stage": stage,
+            "elapsedSec": elapsed_s,
+            "layersLoaded": self._serve_layers_loaded,
+            "layersTotal": self._serve_layers_total,
+            "logLine": self._server_log_tail[-1] if self._server_log_tail else "",
+            "error": error if error is not None else self._serve_error,
+        }
+
     def _probe_local_server_state(self) -> dict[str, Any] | None:
-        if not self._serving_port or not self._server_proc or self._server_proc.returncode is not None:
+        if not self._serving_port or not self._server_proc:
             return None
+        if self._server_proc.returncode is not None:
+            err = self._serve_error or (
+                " | ".join(self._server_log_tail[-2:])
+                if self._server_log_tail
+                else f"推理进程已退出 (code={self._server_proc.returncode})"
+            )
+            return self._build_serve_state_payload(ok=False, status="error", error=err)
+        if self._serve_error:
+            return self._build_serve_state_payload(ok=False, status="error", error=self._serve_error)
         try:
             opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
             with opener.open(f"http://127.0.0.1:{self._serving_port}/health", timeout=0.35) as resp:
@@ -377,18 +602,21 @@ class LocalModelManager:
                 data = json.loads(raw) if raw.startswith("{") else {"status": "ok"}
                 st_str = str(data.get("status") or "").lower()
                 is_ready = resp.status == 200 and st_str in ("ok", "ready", "")
-                return {
-                    "ok": is_ready,
-                    "status": "ready" if is_ready else ("loading" if "load" in st_str else "ready"),
-                    "device": self._serving_engine or "llama.cpp-omni",
-                    "error": None,
-                }
+                if is_ready:
+                    self._serve_progress = 1.0
+                    self._serve_stage = "模型已加载到显存，就绪可用"
+                return self._build_serve_state_payload(
+                    ok=is_ready,
+                    status="ready" if is_ready else ("loading" if "load" in st_str else "ready"),
+                    error=None,
+                )
         except urllib.error.HTTPError as exc:
             if exc.code == 503:
-                return {"ok": False, "status": "loading", "device": self._serving_engine or "llama.cpp-omni"}
-            return {"ok": False, "status": "starting", "device": self._serving_engine or "llama.cpp-omni"}
+                self._serve_progress = max(self._serve_progress, 0.30)
+                return self._build_serve_state_payload(ok=False, status="loading")
+            return self._build_serve_state_payload(ok=False, status="starting")
         except Exception:
-            return {"ok": False, "status": "starting", "device": self._serving_engine or "llama.cpp-omni"}
+            return self._build_serve_state_payload(ok=False, status="starting")
 
     def list_models(self) -> dict[str, Any]:
         gpu = self.gpu_info()
@@ -751,6 +979,13 @@ class LocalModelManager:
 
         self._server_log_tail.clear()
         self._omni_session_state = {}
+        self._serve_started_at = time.monotonic()
+        self._serve_progress = 0.08
+        self._serve_stage = "正在拉起 C++ 推理引擎进程..."
+        self._serve_layers_loaded = None
+        self._serve_layers_total = None
+        self._serve_error = None
+
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=str(Path(cmd[0]).parent) if Path(cmd[0]).is_file() else None,
@@ -758,6 +993,10 @@ class LocalModelManager:
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
+        # Bind child process to Windows Kill-On-Close Job Object so closing the .bat console
+        # or killing Python ALWAYS terminates llama-omni-server.exe and frees VRAM immediately.
+        self._win_job.assign_pid(proc.pid)
+
         self._server_proc = proc
         self._serving_model_id = model_id
         self._serving_port = serve_port
@@ -773,6 +1012,7 @@ class LocalModelManager:
                 "exception",
                 "out of memory",
                 "using device",
+                "offloaded",
                 "omni_init",
                 "update_session_config",
                 "LLM->TTS: text=",
@@ -791,6 +1031,36 @@ class LocalModelManager:
                         self._server_log_tail.append(line)
                         if len(self._server_log_tail) > 40:
                             self._server_log_tail = self._server_log_tail[-40:]
+                        prev_prog = self._serve_progress
+                        prev_stage = self._serve_stage
+                        new_prog, new_stage, l_loaded, l_total, fatal_err = parse_llama_load_progress(
+                            line,
+                            current_progress=self._serve_progress,
+                            current_stage=self._serve_stage,
+                        )
+                        self._serve_progress = new_prog
+                        self._serve_stage = new_stage
+                        if l_loaded is not None:
+                            self._serve_layers_loaded = l_loaded
+                        if l_total is not None:
+                            self._serve_layers_total = l_total
+                        if fatal_err:
+                            self._serve_error = fatal_err
+                        if new_prog > prev_prog + 0.01 or new_stage != prev_stage or fatal_err:
+                            self._publish(
+                                {
+                                    "modelId": model_id,
+                                    "eventKind": "serve_loading",
+                                    "status": "error" if fatal_err else "loading",
+                                    "progress": round(new_prog, 3),
+                                    "message": new_stage,
+                                    "serveState": self._build_serve_state_payload(
+                                        ok=False,
+                                        status="error" if fatal_err else "loading",
+                                        error=fatal_err,
+                                    ),
+                                }
+                            )
                         # Only forward high-signal events to stdout to avoid flooding the terminal pipe
                         if (
                             any(k in line for k in important_kw)
@@ -829,7 +1099,49 @@ class LocalModelManager:
             "wsUrl": "/v1/local-omni/ws" if spec.role == "full_duplex_voice" else None,
             "protocol": spec.protocol,
             "status": "loading",
+            "serveState": self._build_serve_state_payload(ok=False, status="starting"),
         }
+
+    def stop_server_sync(self) -> None:
+        """Synchronous process-tree cleanup safe for `atexit` and emergency shutdown."""
+        proc = self._server_proc
+        stopped_port = self._serving_port
+        self._server_proc = None
+        self._serving_model_id = None
+        self._serving_port = None
+        self._serving_engine = None
+        self._serving_gpu_id = None
+        self._serve_started_at = 0.0
+        self._serve_progress = 0.0
+        self._serve_stage = ""
+        self._serve_layers_loaded = None
+        self._serve_layers_total = None
+        self._serve_error = None
+        old_out = self._omni_session_state.get("output_dir")
+        self._omni_session_state = {}
+        if isinstance(old_out, str) and old_out:
+            shutil.rmtree(old_out, ignore_errors=True)
+        if proc is not None and proc.returncode is None:
+            try:
+                if sys.platform == "win32" and proc.pid:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        capture_output=True,
+                        timeout=6,
+                        check=False,
+                    )
+                else:
+                    proc.terminate()
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        if stopped_port:
+            try:
+                kill_stale_listeners_on_port(stopped_port)
+            except Exception:
+                pass
 
     async def stop_server(self) -> dict[str, Any]:
         log_task = self._server_log_task
@@ -845,6 +1157,12 @@ class LocalModelManager:
         self._serving_port = None
         self._serving_engine = None
         self._serving_gpu_id = None
+        self._serve_started_at = 0.0
+        self._serve_progress = 0.0
+        self._serve_stage = ""
+        self._serve_layers_loaded = None
+        self._serve_layers_total = None
+        self._serve_error = None
         old_out = self._omni_session_state.get("output_dir")
         self._omni_session_state = {}
         if isinstance(old_out, str) and old_out:
@@ -874,3 +1192,4 @@ class LocalModelManager:
         for mid in list(self._tasks.keys()):
             await self.cancel_download(mid)
         await self.stop_server()
+        self._win_job.close()
