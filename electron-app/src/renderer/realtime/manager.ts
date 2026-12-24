@@ -174,6 +174,7 @@ export class RealtimeVoiceManager {
   private pendingConfirmId: string | null = null;
   private lastReportMs = 0;
   private lastSummary = "";
+  private lastErrorMsg: string | null = null;
   private active = false;
 
   constructor(settings: AppSettings, actions: RealtimeBridgeActions) {
@@ -203,6 +204,7 @@ export class RealtimeVoiceManager {
   async start(): Promise<void> {
     if (this.active) return;
     this.active = true;
+    this.lastErrorMsg = null;
     const preset = REALTIME_PRESETS[this.settings.realtimeProvider];
     this.actions.onConnectionState("connecting", `正在连接 ${preset.label}...`);
 
@@ -404,18 +406,30 @@ export class RealtimeVoiceManager {
 
     ws.onopen = async () => {
       this.sendSessionHandshake(preset);
-      this.actions.onConnectionState("connected", `已连接 ${preset.label}（AEC 已开启）`);
+      if (provider === "local_omni") {
+        this.actions.onConnectionState("connecting", "正在初始化本地全双工引擎（加载音视频与 TTS）...");
+      } else {
+        this.actions.onConnectionState("connected", `已连接 ${preset.label}（AEC 已开启）`);
+      }
       await this.mic.start(preset.sampleRate, {
         onPcmChunk: (pcm16) => this.pushMicChunk(pcm16),
         onLevel: (lvl) => this.actions.onMicLevel(lvl),
         onSpeechStart: () => {
-          // Barge-in: immediately silence AI playback and notify upstream (including local_omni -> /v1/stream/break)
-          this.player.flush();
-          if (provider !== "gemini_live_1") {
+          // Barge-in: immediately silence local AI playback when user clearly interrupts;
+          // NOTE: for native full-duplex `local_omni` (MiniCPM-o 4.5), NEVER send `response.cancel`
+          // on user speech start — the model natively listens while speaking and needs all speech
+          // chunks streamed continuously to `/v1/stream/prefill`.
+          if (provider !== "local_omni") {
+            this.player.flush();
+          }
+          if (provider !== "gemini_live_1" && provider !== "local_omni") {
             this.sendJson({ type: "response.cancel" });
           }
         },
-        onError: (err) => this.actions.onConnectionState("error", `麦克风启动失败：${err}`),
+        onError: (err) => {
+          this.lastErrorMsg = `麦克风启动失败：${err}`;
+          this.actions.onConnectionState("error", this.lastErrorMsg);
+        },
       });
     };
 
@@ -429,14 +443,19 @@ export class RealtimeVoiceManager {
     };
 
     ws.onerror = () => {
-      this.actions.onConnectionState("error", `连接 ${preset.label} 失败，请检查 API Key、网络或本地模型服务`);
+      this.lastErrorMsg = `连接 ${preset.label} 失败，请检查 API Key、网络或本地模型服务`;
+      this.actions.onConnectionState("error", this.lastErrorMsg);
     };
 
     ws.onclose = () => {
       this.mic.stop();
       this.player.flush();
       if (this.active) {
-        this.actions.onConnectionState("disconnected", "Realtime 会话已断开");
+        if (this.lastErrorMsg) {
+          this.actions.onConnectionState("error", this.lastErrorMsg);
+        } else {
+          this.actions.onConnectionState("disconnected", "Realtime 会话已断开");
+        }
         this.active = false;
       }
     };
@@ -548,7 +567,15 @@ export class RealtimeVoiceManager {
     if (name === "steer_cua") {
       const feedback = String(args.feedback || "").trim();
       const tid = String(args.taskId || this.activeTaskId || "");
-      if (feedback) this.actions.onSteerTask(tid, feedback);
+      if (feedback) {
+        if (tid) {
+          this.actions.onSteerTask(tid, feedback);
+        } else {
+          const newTid = this.actions.onDispatchIntent(feedback, "auto");
+          this.activeTaskId = newTid;
+          return { accepted: true, async: true, taskId: newTid, message: "已作为新桌面指令提交给后台执行引擎" };
+        }
+      }
       return { accepted: true, taskId: tid, message: "纠偏指令已实时注入后台任务" };
     }
 
@@ -608,11 +635,17 @@ export class RealtimeVoiceManager {
     if (provider === "local_omni") {
       const etype = String(ev.type || "");
       if (etype === "error") {
-        this.actions.onConnectionState("error", String(ev.message || "本地全双工引擎未就绪"));
+        this.lastErrorMsg = String(ev.message || "本地全双工引擎未就绪");
+        this.actions.onConnectionState("error", this.lastErrorMsg);
         return;
       }
       if (etype === "session.created") {
-        this.actions.onConnectionState("connected", "已连接本地全双工引擎 MiniCPM-o 4.5（AEC 已开启）");
+        this.lastErrorMsg = null;
+        this.actions.onConnectionState("connected", "本地全双工已就绪（MiniCPM-o 4.5 · 请直接说话）");
+        return;
+      }
+      if (etype === "user_transcript" && typeof ev.text === "string" && ev.text.trim()) {
+        this.actions.onTranscript("user", ev.text.trim());
         return;
       }
       if (etype === "tool_call" && typeof ev.name === "string") {

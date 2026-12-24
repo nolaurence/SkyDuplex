@@ -533,9 +533,11 @@ class SidecarSession:
                         self._last_pushed_frame_bytes,
                         frame.jpeg_bytes,
                     )
-                    if self._last_pushed_frame_bytes is None or ratio >= 0.015:
+                    if self._last_pushed_frame_bytes is None or ratio >= 0.035:
                         self._last_pushed_frame_bytes = frame.jpeg_bytes
-                        compact = SkyDiveRuntime._downscale_frame(frame, 1024, jpeg_quality=55)
+                        compact = await asyncio.to_thread(
+                            SkyDiveRuntime._downscale_frame, frame, 768, jpeg_quality=50
+                        )
                         await self.send_json(
                             {
                                 "type": "screen_frame",

@@ -44,6 +44,41 @@ _SWITCH_WINDOW_RE = re.compile(
 _REFRESH_RE = re.compile(r"^(?:刷新|刷新页面|refresh|reload|f5)$", re.IGNORECASE)
 _BACK_RE = re.compile(r"^(?:后退|返回上一页|返回|go\s+back)$", re.IGNORECASE)
 _ESC_RE = re.compile(r"^(?:按?\s*esc|退出全屏|escape)$", re.IGNORECASE)
+_OPEN_APP_RE = re.compile(
+    r"^(?:请?(?:帮我|给我|帮我把|把)?)?(?:打开|启动|开启)(?:一下)?\s*(.+?)(?:吧|呗|好吗|可以吗|谢谢|了)?$",
+    re.IGNORECASE,
+)
+
+# Direct Windows / cross-platform app aliases for sub-100ms System 1 launch (single-step open only)
+_FAST_OPEN_APPS: dict[str, str] = {
+    "chrome": "chrome",
+    "谷歌": "chrome",
+    "谷歌浏览器": "chrome",
+    "google chrome": "chrome",
+    "edge": "msedge",
+    "微软浏览器": "msedge",
+    "记事本": "notepad",
+    "notepad": "notepad",
+    "计算器": "calc",
+    "calculator": "calc",
+    "设置": "ms-settings:",
+    "系统设置": "ms-settings:",
+    "控制面板": "control",
+    "任务管理器": "taskmgr",
+    "资源管理器": "explorer",
+    "文件资源管理器": "explorer",
+    "我的电脑": "explorer",
+    "终端": "wt",
+    "命令行": "cmd",
+    "powershell": "pwsh",
+    "画图": "mspaint",
+    "微信": "WeChat",
+    "wechat": "WeChat",
+    "qq": "QQ",
+    "vscode": "code",
+    "vs code": "code",
+    "浏览器": "chrome",
+}
 
 
 def match_fast_path_commands(
@@ -100,4 +135,13 @@ def match_fast_path_commands(
         return [ActionCommand(verb="hotkey", args={"keys": ["alt", "left"]}, raw="hotkey alt+left")]
     if _ESC_RE.fullmatch(cleaned):
         return [ActionCommand(verb="press", args={"keys": ["esc"]}, raw="press esc")]
+
+    # Single-step app launch (e.g. "帮我打开 Chrome" / "打开谷歌浏览器" / "打开记事本").
+    # Multi-step goals like "帮我打开浏览器搜索今天的天气" are NOT matched here and go to System 2 VLM.
+    if m_open := _OPEN_APP_RE.fullmatch(cleaned):
+        target_raw = m_open.group(1).strip()
+        target_low = target_raw.lower()
+        if target_low in _FAST_OPEN_APPS:
+            app_name = _FAST_OPEN_APPS[target_low]
+            return [ActionCommand(verb="open_app", args={"text": app_name}, raw=f'open_app "{app_name}"')]
     return None

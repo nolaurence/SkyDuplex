@@ -205,6 +205,15 @@ export class SidecarClient {
     return await resp.json();
   }
 
+  async setRuntimeMirror(githubMirror: string): Promise<{ ok: boolean; error?: string } & Partial<LocalModelsResponse>> {
+    const resp = await fetch(`${this.baseUrl}/v1/models/local/config`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ github_mirror: githubMirror }),
+    });
+    return await resp.json();
+  }
+
   async downloadLocalModel(
     modelId: string,
     source: "modelscope" | "huggingface",
@@ -271,12 +280,17 @@ export class SidecarClient {
 
   async downloadLocalRuntime(
     backend: "cuda" | "vulkan",
-    target: "llama_omni" | "llama_cpp" = "llama_omni"
+    target: "llama_omni" | "llama_cpp" = "llama_omni",
+    githubMirror?: string
   ): Promise<{ ok: boolean; runtime?: unknown }> {
     const resp = await fetch(`${this.baseUrl}/v1/models/runtime/download`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ backend, target }),
+      body: JSON.stringify({
+        backend,
+        target,
+        ...(githubMirror && githubMirror.trim() ? { github_mirror: githubMirror.trim() } : {}),
+      }),
     });
     return await resp.json();
   }

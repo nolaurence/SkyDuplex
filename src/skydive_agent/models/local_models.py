@@ -27,7 +27,9 @@ from typing import Any
 from .llama_omni_runner import (
     LlamaOmniRuntimeManager,
     build_cpp_server_command,
+    kill_stale_listeners_on_port,
     locate_gguf_artifacts,
+    pick_best_cuda_gpu,
 )
 
 
@@ -146,26 +148,51 @@ def _models_config_file() -> Path:
     return Path.home() / ".local" / "share" / "skydive-agent" / "local_models_config.json"
 
 
-def _load_saved_models_root() -> Path | None:
+def _load_models_config() -> dict[str, Any]:
     cfg_file = _models_config_file()
     try:
         if cfg_file.is_file():
             data = json.loads(cfg_file.read_text(encoding="utf-8"))
-            raw = data.get("modelsRoot") if isinstance(data, dict) else None
-            if isinstance(raw, str) and raw.strip():
-                return Path(raw.strip()).expanduser()
+            if isinstance(data, dict):
+                return data
     except Exception:
         pass
+    return {}
+
+
+def _save_models_config(patch: dict[str, Any]) -> None:
+    cfg_file = _models_config_file()
+    try:
+        current = _load_models_config()
+        current.update(patch)
+        cfg_file.parent.mkdir(parents=True, exist_ok=True)
+        cfg_file.write_text(json.dumps(current, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _load_saved_models_root() -> Path | None:
+    raw = _load_models_config().get("modelsRoot")
+    if isinstance(raw, str) and raw.strip():
+        return Path(raw.strip()).expanduser()
+    return None
+
+
+def _load_saved_github_mirror() -> str | None:
+    if env_m := os.environ.get("SKYDIVE_GITHUB_MIRROR"):
+        return env_m.strip()
+    raw = _load_models_config().get("githubMirror")
+    if isinstance(raw, str) and raw.strip():
+        return raw.strip()
     return None
 
 
 def _save_models_root(root: Path) -> None:
-    cfg_file = _models_config_file()
-    try:
-        cfg_file.parent.mkdir(parents=True, exist_ok=True)
-        cfg_file.write_text(json.dumps({"modelsRoot": str(root)}, ensure_ascii=False, indent=2), encoding="utf-8")
-    except OSError:
-        pass
+    _save_models_config({"modelsRoot": str(root)})
+
+
+def _save_github_mirror(mirror: str) -> None:
+    _save_models_config({"githubMirror": mirror})
 
 
 def default_models_root() -> Path:
@@ -262,10 +289,13 @@ class LocalModelManager:
         self._serving_model_id: str | None = None
         self._serving_port: int | None = None
         self._serving_engine: str | None = None
+        self._serving_gpu_id: int | None = None
+        self._omni_session_state: dict[str, Any] = {}
         self._server_log_tail: list[str] = []
         self._server_log_task: asyncio.Task[Any] | None = None
         self.runtime_mgr = LlamaOmniRuntimeManager(
             runtime_root=runtime_root,
+            github_mirror=_load_saved_github_mirror(),
             on_progress=lambda st: self._publish(
                 {
                     "modelId": "__runtime__",
@@ -275,10 +305,12 @@ class LocalModelManager:
                     "installed": bool(st.get("installed", False)),
                     "hasFullDuplexOmni": bool(st.get("hasFullDuplexOmni", False)),
                     "hasLlamaServer": bool(st.get("hasLlamaServer", False)),
+                    "githubMirror": st.get("githubMirror", "auto"),
+                    "activeMirror": st.get("activeMirror", ""),
                     "downloadedBytes": st.get("downloadedBytes", 0),
                     "totalBytes": st.get("totalBytes", 0),
                     "progress": st.get("progress", 0.0),
-                    "speedBps": 0.0,
+                    "speedBps": float(st.get("speedBps", 0.0)),
                     "message": st.get("message", ""),
                 }
             ),
@@ -327,6 +359,12 @@ class LocalModelManager:
         self.models_root = resolved
         if persist:
             _save_models_root(resolved)
+        return self.list_models()
+
+    def set_github_mirror(self, mirror: str | None, *, persist: bool = True) -> dict[str, Any]:
+        norm = self.runtime_mgr.set_github_mirror(mirror)
+        if persist:
+            _save_github_mirror(norm)
         return self.list_models()
 
     def _probe_local_server_state(self) -> dict[str, Any] | None:
@@ -645,8 +683,8 @@ class LocalModelManager:
             "downloadedBytes": total_bytes,
         }
 
-    def get_active_omni_server(self) -> tuple[str, Path, str] | None:
-        """Return `(http_base_url, model_dir, model_id)` when a `llama-omni-server` instance is active."""
+    def get_active_omni_server(self) -> tuple[str, Path, str, dict[str, Any]] | None:
+        """Return `(http_base_url, model_dir, model_id, shared_state)` when `llama-omni-server` is active."""
         if (
             self._server_proc is not None
             and self._server_proc.returncode is None
@@ -658,6 +696,7 @@ class LocalModelManager:
                 f"http://127.0.0.1:{self._serving_port}",
                 self.model_dir(self._serving_model_id),
                 self._serving_model_id,
+                self._omni_session_state,
             )
         return None
 
@@ -681,6 +720,13 @@ class LocalModelManager:
 
         await self.stop_server()
         serve_port = int(port or spec.default_serve_port)
+        # Clear any orphan llama-server left listening on the target port from a previous run
+        await asyncio.to_thread(kill_stale_listeners_on_port, serve_port)
+
+        best_gpu = await asyncio.to_thread(pick_best_cuda_gpu)
+        # Align with Comni vram_probe: 8K ctx needs >= 14GB free VRAM; drop to 4096 on tighter GPUs
+        ctx_size = 8192 if (best_gpu is None or best_gpu[1] >= 14.0) else 4096
+
         cmd = custom_cmd
         engine_kind = "custom"
         if not cmd:
@@ -689,14 +735,26 @@ class LocalModelManager:
                 mdir,
                 port=serve_port,
                 runtime_root=self.runtime_mgr.runtime_root,
+                ctx_size=ctx_size,
             )
             if err or not cmd:
                 return {"ok": False, "error": err or "未找到 C++ 推理引擎", "localDir": str(mdir)}
 
+        proc_env = os.environ.copy()
+        for k in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"):
+            proc_env.pop(k, None)
+        proc_env["NO_PROXY"] = "*"
+        if best_gpu is not None:
+            # Pin to the single GPU with the most free VRAM (avoids WDDM display GPU OOM)
+            proc_env["CUDA_DEVICE_ORDER"] = "PCI_BUS_ID"
+            proc_env["CUDA_VISIBLE_DEVICES"] = str(best_gpu[0])
+
         self._server_log_tail.clear()
+        self._omni_session_state = {}
         proc = await asyncio.create_subprocess_exec(
             *cmd,
             cwd=str(Path(cmd[0]).parent) if Path(cmd[0]).is_file() else None,
+            env=proc_env,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
         )
@@ -704,8 +762,24 @@ class LocalModelManager:
         self._serving_model_id = model_id
         self._serving_port = serve_port
         self._serving_engine = engine_kind
+        self._serving_gpu_id = best_gpu[0] if best_gpu is not None else None
 
         async def _tail_logs() -> None:
+            important_kw = (
+                "error",
+                "ERR",
+                "fail",
+                "abort",
+                "exception",
+                "out of memory",
+                "using device",
+                "omni_init",
+                "update_session_config",
+                "LLM->TTS: text=",
+                "RTF=",
+                "HTTP server is listening",
+                "ready",
+            )
             try:
                 assert proc.stdout is not None
                 while True:
@@ -717,7 +791,13 @@ class LocalModelManager:
                         self._server_log_tail.append(line)
                         if len(self._server_log_tail) > 40:
                             self._server_log_tail = self._server_log_tail[-40:]
-                        print(f"[{engine_kind}:{model_id}] {line}", flush=True)
+                        # Only forward high-signal events to stdout to avoid flooding the terminal pipe
+                        if (
+                            any(k in line for k in important_kw)
+                            and "LLM->TTS: text=''" not in line
+                            and "Mel spectrogram ready" not in line
+                        ):
+                            print(f"[{engine_kind}:{model_id}] {line}", flush=True)
             except asyncio.CancelledError:
                 raise
             except Exception:
@@ -760,16 +840,33 @@ class LocalModelManager:
         proc = self._server_proc
         self._server_proc = None
         stopped_id = self._serving_model_id
+        stopped_port = self._serving_port
         self._serving_model_id = None
         self._serving_port = None
         self._serving_engine = None
+        self._serving_gpu_id = None
+        old_out = self._omni_session_state.get("output_dir")
+        self._omni_session_state = {}
+        if isinstance(old_out, str) and old_out:
+            shutil.rmtree(old_out, ignore_errors=True)
         if proc is not None and proc.returncode is None:
             try:
-                proc.terminate()
+                if sys.platform == "win32" and proc.pid:
+                    await asyncio.to_thread(
+                        subprocess.run,
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        capture_output=True,
+                        timeout=8,
+                        check=False,
+                    )
+                else:
+                    proc.terminate()
                 await asyncio.wait_for(proc.wait(), timeout=5.0)
             except Exception:
                 proc.kill()
                 await proc.wait()
+        if stopped_port:
+            await asyncio.to_thread(kill_stale_listeners_on_port, stopped_port)
         return {"ok": True, "stoppedModelId": stopped_id}
 
     async def aclose(self) -> None:

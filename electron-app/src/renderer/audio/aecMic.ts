@@ -62,6 +62,12 @@ export class AecMicrophoneCapture {
   private active = false;
   private speaking = false;
   private lastSpeechMs = 0;
+  private lastLevelEmitMs = 0;
+  private speechThreshold = 0.025;
+
+  setSpeechThreshold(threshold: number): void {
+    this.speechThreshold = threshold;
+  }
 
   get isRunning(): boolean {
     return this.active;
@@ -83,9 +89,15 @@ export class AecMicrophoneCapture {
       });
 
       this.ctx = new AudioContext({ sampleRate: targetSampleRate });
+      if (this.ctx.state === "suspended") {
+        await this.ctx.resume();
+      }
       this.source = this.ctx.createMediaStreamSource(this.stream);
-      // 2048 samples @ 24kHz ≈ 85ms chunk; low latency & universal in Electron Chromium
+      // 2048 samples @ 16kHz/24kHz; route through a zero-gain node so Chromium keeps clocking
+      // ScriptProcessorNode without leaking raw mic audio back into speakers.
       this.processor = this.ctx.createScriptProcessor(2048, 1, 1);
+      const silentSink = this.ctx.createGain();
+      silentSink.gain.value = 0;
 
       this.processor.onaudioprocess = (ev) => {
         if (!this.active || !this.ctx) return;
@@ -95,10 +107,13 @@ export class AecMicrophoneCapture {
           sumSq += input[i] * input[i];
         }
         const rms = Math.sqrt(sumSq / Math.max(1, input.length));
-        callbacks.onLevel?.(Math.min(1, rms * 4.5));
-
         const now = Date.now();
-        if (rms > 0.025) {
+        if (now - this.lastLevelEmitMs >= 120) {
+          this.lastLevelEmitMs = now;
+          callbacks.onLevel?.(Math.min(1, rms * 4.5));
+        }
+
+        if (rms > this.speechThreshold) {
           if (!this.speaking) {
             this.speaking = true;
             callbacks.onSpeechStart?.();
@@ -113,7 +128,8 @@ export class AecMicrophoneCapture {
       };
 
       this.source.connect(this.processor);
-      this.processor.connect(this.ctx.destination);
+      this.processor.connect(silentSink);
+      silentSink.connect(this.ctx.destination);
       this.active = true;
     } catch (err) {
       this.stop();
@@ -149,6 +165,10 @@ export class PcmAudioPlayer {
   private nextStart = 0;
   private scheduled: AudioBufferSourceNode[] = [];
 
+  get isPlaying(): boolean {
+    return this.scheduled.length > 0;
+  }
+
   private ensureContext(sampleRate: number): AudioContext {
     if (!this.ctx || this.ctx.state === "closed") {
       this.ctx = new AudioContext({ sampleRate });
@@ -173,7 +193,8 @@ export class PcmAudioPlayer {
     src.connect(ctx.destination);
 
     const now = ctx.currentTime;
-    const startAt = Math.max(now + 0.01, this.nextStart);
+    // Use 40ms jitter buffer when starting a new playback burst to prevent micro-stutters
+    const startAt = this.nextStart > now + 0.005 ? this.nextStart : now + 0.04;
     src.start(startAt);
     this.nextStart = startAt + buf.duration;
     this.scheduled.push(src);

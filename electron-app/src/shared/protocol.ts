@@ -136,6 +136,8 @@ export interface ModelDownloadProgressMessage {
   installed?: boolean;
   hasFullDuplexOmni?: boolean;
   hasLlamaServer?: boolean;
+  githubMirror?: string;
+  activeMirror?: string;
   downloadedBytes: number;
   totalBytes: number;
   progress: number;
@@ -178,6 +180,9 @@ export interface LlamaRuntimeStatus {
   installed: boolean;
   downloading?: boolean;
   target?: "llama_omni" | "llama_cpp";
+  githubMirror?: string;
+  activeMirror?: string;
+  speedBps?: number;
   omniServerPath: string;
   llamaServerPath: string;
   hasFullDuplexOmni: boolean;
@@ -282,6 +287,7 @@ export interface AppSettings {
   // Local Model Downloads
   localModelSource: "modelscope" | "huggingface";
   localModelsDir: string;
+  runtimeMirror: string;
   activeLocalModelId: string;
   localOmniEndpoint: string;
   // Hotkeys
@@ -345,6 +351,7 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   frameFps: 1.0,
   localModelSource: "modelscope",
   localModelsDir: "",
+  runtimeMirror: "auto",
   activeLocalModelId: "minicpm-o-4.5",
   localOmniEndpoint: "ws://127.0.0.1:8790/v1/local-omni/ws",
   wakeHotkey: "CommandOrControl+Shift+Space",

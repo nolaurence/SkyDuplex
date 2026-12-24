@@ -32,6 +32,222 @@ OMNI_RELEASES_API = "https://api.github.com/repos/tc-mb/llama.cpp-omni/releases/
 OMNI_REPO_URL = "https://github.com/OpenBMB/llama.cpp-omni"
 OMNI_RELEASES_PAGE = "https://github.com/tc-mb/llama.cpp-omni/releases"
 
+# Verified China GitHub Release acceleration mirrors (support HTTP 206 Range + binary integrity)
+GITHUB_MIRROR_CHAIN: tuple[str, ...] = (
+    "https://cdn.gh-proxy.com/",
+    "https://cdn.gh-proxy.org/",
+    "https://hk.gh-proxy.org/",
+    "https://edgeone.gh-proxy.org/",
+    "",  # Fallback: GitHub official direct
+)
+
+
+def normalize_mirror_mode(raw: str | None) -> str:
+    val = (raw or "").strip()
+    if not val:
+        return "auto"
+    low = val.lower()
+    if low in ("auto", "direct"):
+        return low
+    if not low.startswith(("http://", "https://")):
+        val = "https://" + val
+    return val.rstrip("/") + "/"
+
+
+def _mirror_label(prefix: str) -> str:
+    if not prefix:
+        return "github.com 直连"
+    cleaned = prefix.replace("https://", "").replace("http://", "").strip("/")
+    return cleaned or prefix
+
+
+def build_github_mirror_candidates(url: str, mirror_mode: str = "auto") -> list[tuple[str, str]]:
+    """Build ordered `(mirror_label, resolved_url)` candidates for a GitHub Release download URL."""
+    mode = normalize_mirror_mode(mirror_mode)
+    if mode == "direct":
+        return [(_mirror_label(""), url)]
+
+    prefixes: list[str] = []
+    if mode != "auto":
+        prefixes.append(mode)
+    for p in GITHUB_MIRROR_CHAIN:
+        if p not in prefixes:
+            prefixes.append(p)
+
+    is_github_url = url.startswith(("https://github.com/", "https://objects.githubusercontent.com/"))
+    out: list[tuple[str, str]] = []
+    for p in prefixes:
+        if not p or not is_github_url:
+            out.append((_mirror_label(""), url))
+            if not is_github_url:
+                break
+        else:
+            out.append((_mirror_label(p), f"{p.rstrip('/')}/{url}"))
+    return out
+
+
+def validate_download_magic(filename: str, first_chunk: bytes, content_type: str = "") -> str | None:
+    """Reject HTML error pages and verify binary magic headers (`.exe` -> MZ, `.zip` -> PK)."""
+    ct_low = (content_type or "").lower()
+    if "text/html" in ct_low:
+        return f"响应 Content-Type 异常（{content_type}），疑似代理错误页"
+    if not first_chunk:
+        return "服务端返回空内容"
+    head_l = first_chunk[:256].lstrip().lower()
+    if head_l.startswith((b"<!doctype", b"<html", b"<head", b"<?xml")):
+        return "下载内容为 HTML/XML 页面而非二进制文件"
+    fname_low = filename.lower()
+    if fname_low.endswith(".exe") and not first_chunk.startswith(b"MZ"):
+        return f"EXE 文件魔数校验失败（期望 MZ，实际 {first_chunk[:4]!r}）"
+    if fname_low.endswith(".zip") and not first_chunk.startswith(b"PK"):
+        return f"ZIP 文件魔数校验失败（期望 PK，实际 {first_chunk[:4]!r}）"
+    return None
+
+
+def _parse_content_range_total(header_val: str | None) -> int:
+    if not header_val or "/" not in header_val:
+        return 0
+    tail = header_val.rsplit("/", 1)[-1].strip()
+    try:
+        return int(tail)
+    except ValueError:
+        return 0
+
+
+def download_with_mirror_fallback(
+    url: str,
+    dest: Path,
+    *,
+    filename: str,
+    mirror_mode: str = "auto",
+    cancel_ev: threading.Event | None = None,
+    on_progress: Callable[[str, int, int, float], None] | None = None,
+    urlopen_fn: Callable[..., Any] = urllib.request.urlopen,
+    timeout_s: float = 45.0,
+) -> str:
+    """Download `url` to `dest` with China mirror auto-fallback, HTTP 206 resume & magic check.
+
+    Returns the label of the mirror node that succeeded.
+    """
+    candidates = build_github_mirror_candidates(url, mirror_mode)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    errors: list[str] = []
+
+    for idx, (label, cand_url) in enumerate(candidates):
+        if cancel_ev is not None and cancel_ev.is_set():
+            raise RuntimeError("cancelled")
+
+        # Validate any existing partial file header before trying HTTP 206 Range resume
+        existing_bytes = 0
+        if dest.is_file():
+            try:
+                existing_bytes = dest.stat().st_size
+                if existing_bytes > 0:
+                    with dest.open("rb") as rf:
+                        head = rf.read(256)
+                    if validate_download_magic(filename, head):
+                        dest.unlink(missing_ok=True)
+                        existing_bytes = 0
+            except OSError:
+                dest.unlink(missing_ok=True)
+                existing_bytes = 0
+
+        headers = {"User-Agent": "MiniSkydive/0.3"}
+        if existing_bytes > 0:
+            headers["Range"] = f"bytes={existing_bytes}-"
+
+        if on_progress:
+            on_progress(label, existing_bytes, 0, 0.0)
+
+        try:
+            req = urllib.request.Request(cand_url, headers=headers)
+            with urlopen_fn(req, timeout=timeout_s) as resp:
+                status_code = getattr(resp, "status", None) or getattr(resp, "code", 200)
+                if status_code not in (200, 206):
+                    raise RuntimeError(f"HTTP {status_code}")
+
+                resp_headers = getattr(resp, "headers", {}) or {}
+                ct = str(resp_headers.get("Content-Type") or "")
+                content_len = int(resp_headers.get("Content-Length") or 0)
+
+                if status_code == 206 and existing_bytes > 0:
+                    mode_open = "ab"
+                    done_len = existing_bytes
+                    total_len = _parse_content_range_total(resp_headers.get("Content-Range")) or (
+                        existing_bytes + content_len if content_len > 0 else 0
+                    )
+                    need_magic = False
+                else:
+                    mode_open = "wb"
+                    done_len = 0
+                    total_len = content_len
+                    need_magic = True
+
+                first_chunk = resp.read(256 * 1024)
+                if need_magic:
+                    magic_err = validate_download_magic(filename, first_chunk, ct)
+                    if magic_err:
+                        raise RuntimeError(magic_err)
+                elif not first_chunk and (total_len <= 0 or done_len < total_len):
+                    raise RuntimeError("断点续传返回空数据")
+
+                t_start = time.monotonic()
+                bytes_this_attempt = 0
+                last_report = t_start
+
+                with dest.open(mode_open) as out:
+                    if first_chunk:
+                        out.write(first_chunk)
+                        done_len += len(first_chunk)
+                        bytes_this_attempt += len(first_chunk)
+                    while True:
+                        if cancel_ev is not None and cancel_ev.is_set():
+                            raise RuntimeError("cancelled")
+                        chunk = resp.read(256 * 1024)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        done_len += len(chunk)
+                        bytes_this_attempt += len(chunk)
+                        now = time.monotonic()
+                        if on_progress and (now - last_report >= 0.35):
+                            elapsed = max(0.05, now - t_start)
+                            speed_bps = bytes_this_attempt / elapsed
+                            last_report = now
+                            on_progress(label, done_len, total_len, speed_bps)
+
+                # Verify final length if Content-Length / Content-Range was provided
+                if total_len > 0 and done_len < total_len:
+                    raise RuntimeError(f"下载不完整（已写入 {done_len} / {total_len} 字节）")
+                # Final header sanity check on disk
+                with dest.open("rb") as verify_f:
+                    final_err = validate_download_magic(filename, verify_f.read(256))
+                    if final_err:
+                        dest.unlink(missing_ok=True)
+                        raise RuntimeError(final_err)
+
+                if on_progress:
+                    elapsed = max(0.05, time.monotonic() - t_start)
+                    on_progress(label, done_len, total_len or done_len, bytes_this_attempt / elapsed)
+                return label
+        except urllib.error.HTTPError as exc:
+            if exc.code == 416 and existing_bytes > 0:
+                # Stale/oversized .part file -> clear and let next mirror retry cleanly
+                dest.unlink(missing_ok=True)
+            errors.append(f"{label}: HTTP {exc.code}")
+        except Exception as exc:
+            if cancel_ev is not None and cancel_ev.is_set():
+                raise RuntimeError("cancelled") from exc
+            if "cancelled" in str(exc).lower():
+                raise
+            errors.append(f"{label}: {str(exc)[:120]}")
+
+        # Keep partial file only when its header is verified valid so the next 206-capable mirror can resume
+        if idx < len(candidates) - 1 and on_progress:
+            on_progress(f"切换镜像({candidates[idx + 1][0]})", existing_bytes, 0, 0.0)
+
+    raise RuntimeError(f"所有下载源均失败（{'；'.join(errors[-4:])}）")
+
 
 def default_runtime_root() -> Path:
     if env_dir := os.environ.get("SKYDIVE_LLAMA_RUNTIME_DIR"):
@@ -86,44 +302,86 @@ def _verify_cuda_dlls_if_needed(exe_path: Path) -> bool:
     return _has_dll("cudart64_*.dll") and _has_dll("cublas64_*.dll")
 
 
+def _has_omni_library(exe_path: Path) -> bool:
+    """Check whether `exe_path.parent` contains the full-duplex Omni shared library (`omni.dll` / `libomni.*`)."""
+    parent = exe_path.parent
+    if sys.platform == "win32":
+        return (parent / "omni.dll").is_file() or any(parent.glob("omni*.dll"))
+    return any(parent.glob("libomni.so*")) or any(parent.glob("libomni*.dylib"))
+
+
+def _is_full_duplex_omni_binary(exe_path: Path) -> bool:
+    if not exe_path.is_file():
+        return False
+    if not _verify_cuda_dlls_if_needed(exe_path):
+        return False
+    return exe_path.stem.lower() == "llama-omni-server" or _has_omni_library(exe_path)
+
+
+def _comni_install_dirs() -> list[Path]:
+    if sys.platform != "win32":
+        return []
+    local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+    prog_files = Path(os.environ.get("PROGRAMFILES") or r"C:\Program Files")
+    return [
+        local_app / "Comni",
+        local_app / "Programs" / "Comni",
+        prog_files / "Comni",
+    ]
+
+
 def find_llama_omni_server(runtime_root: Path | None = None) -> Path | None:
-    """Locate a complete `llama-omni-server` (`OpenBMB/llama.cpp-omni` full-duplex C++ binary)."""
+    """Locate a complete `OpenBMB/llama.cpp-omni` full-duplex binary.
+
+    Recognizes both:
+      1. `llama-omni-server[.exe]` (normalized runtime install or PATH), and
+      2. Comni's `llama-server[.exe]` paired with sibling `omni.dll` / `libomni.*`
+         (e.g. `%LOCALAPPDATA%\\Comni\\_internal\\resources\\build\\bin\\Release\\llama-server.exe`).
+    Plain `llama-server[.exe]` without `omni.dll` is NEVER misclassified as full-duplex.
+    """
     if env_bin := os.environ.get("SKYDIVE_LLAMA_OMNI_BIN"):
         p = Path(env_bin).expanduser()
         if p.is_file() and _verify_cuda_dlls_if_needed(p):
             return p
-    exe = _exe_name("llama-omni-server")
+
+    omni_exe = _exe_name("llama-omni-server")
+    server_exe = _exe_name("llama-server")
     root = runtime_root or default_runtime_root()
-    search_dirs: list[Path] = [
-        root / "omni",
-        root / "bin",
-        root,
+
+    # 1. Fast direct checks for our managed runtime dir & official Comni Inno Setup layout
+    direct_candidates: list[Path] = [
+        root / "omni" / omni_exe,
+        root / "omni" / server_exe,
     ]
-    if sys.platform == "win32":
-        local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
-        prog_files = Path(os.environ.get("PROGRAMFILES") or r"C:\Program Files")
-        search_dirs.extend(
+    for cdir in _comni_install_dirs():
+        direct_candidates.extend(
             [
-                local_app / "Programs" / "Comni",
-                local_app / "Programs" / "Comni" / "resources",
-                local_app / "Comni",
-                prog_files / "Comni",
+                cdir / "_internal" / "resources" / "build" / "bin" / "Release" / server_exe,
+                cdir / "_internal" / "resources" / "build" / "bin" / "Release" / omni_exe,
+                cdir / "resources" / "build" / "bin" / "Release" / server_exe,
+                cdir / omni_exe,
             ]
         )
+    for cand in direct_candidates:
+        if _is_full_duplex_omni_binary(cand):
+            return cand
+
+    # 2. Recursive scan across managed runtime & Comni install roots (skip staging/dl_cache)
+    search_dirs: list[Path] = [root / "omni", root / "bin", root, *_comni_install_dirs()]
     for d in search_dirs:
         if not d.is_dir():
             continue
-        direct = d / exe
-        if direct.is_file() and _verify_cuda_dlls_if_needed(direct):
-            return direct
         try:
-            for cand in d.rglob(exe):
-                if ".staging" in cand.as_posix():
-                    continue
-                if cand.is_file() and _verify_cuda_dlls_if_needed(cand):
-                    return cand
+            for pattern in (omni_exe, server_exe):
+                for cand in d.rglob(pattern):
+                    posix = cand.as_posix()
+                    if ".staging" in posix or ".dl_cache" in posix:
+                        continue
+                    if _is_full_duplex_omni_binary(cand):
+                        return cand
         except OSError:
             continue
+
     if found := shutil.which("llama-omni-server"):
         p = Path(found)
         if _verify_cuda_dlls_if_needed(p):
@@ -132,7 +390,12 @@ def find_llama_omni_server(runtime_root: Path | None = None) -> Path | None:
 
 
 def find_llama_server(runtime_root: Path | None = None) -> Path | None:
-    """Locate a verified C++ `llama-server` (CUDA / Vulkan GGUF server, skipping staging dirs)."""
+    """Locate a verified C++ `llama-server` (CUDA / Vulkan GGUF server, skipping staging dirs).
+
+    Falls back to a detected Comni `llama-omni-server` / `llama-server` (which also implements
+    standard OpenAI-compatible GGUF serving) so users with Comni installed don't have to download
+    an extra 400 MB runtime.
+    """
     if env_bin := os.environ.get("SKYDIVE_LLAMA_SERVER_BIN"):
         p = Path(env_bin).expanduser()
         if p.is_file() and _verify_cuda_dlls_if_needed(p):
@@ -147,7 +410,8 @@ def find_llama_server(runtime_root: Path | None = None) -> Path | None:
             return direct
         try:
             for cand in d.rglob(exe):
-                if ".staging" in cand.as_posix():
+                posix = cand.as_posix()
+                if ".staging" in posix or ".dl_cache" in posix:
                     continue
                 if cand.is_file() and _verify_cuda_dlls_if_needed(cand):
                     return cand
@@ -157,6 +421,9 @@ def find_llama_server(runtime_root: Path | None = None) -> Path | None:
         p = Path(found)
         if _verify_cuda_dlls_if_needed(p):
             return p
+    # Reuse installed Comni full-duplex binary if available (supports standard GGUF /v1/chat/completions too)
+    if omni_fallback := find_llama_omni_server(runtime_root):
+        return omni_fallback
     return None
 
 
@@ -214,6 +481,78 @@ def locate_gguf_artifacts(model_dir: Path) -> dict[str, Path | None]:
     }
 
 
+def pick_best_cuda_gpu() -> tuple[int, float] | None:
+    """Pick the NVIDIA GPU index with the most free VRAM (via `nvidia-smi`).
+
+    Returns `(gpu_index, free_gb)` or `None` if no NVIDIA GPU is available.
+    """
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=index,memory.free", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=4.0,
+            check=False,
+        )
+        if proc.returncode != 0 or not proc.stdout.strip():
+            return None
+        best: tuple[int, float] | None = None
+        for line in proc.stdout.strip().splitlines():
+            parts = [p.strip() for p in line.split(",")]
+            if len(parts) < 2:
+                continue
+            try:
+                idx = int(parts[0])
+                free_gb = float(parts[1]) / 1024.0
+            except ValueError:
+                continue
+            if best is None or free_gb > best[1]:
+                best = (idx, free_gb)
+        return best
+    except Exception:
+        return None
+
+
+def kill_stale_listeners_on_port(port: int) -> None:
+    """Kill any leftover `llama-server` / `llama-omni-server` process still LISTENING on `port`."""
+    if sys.platform != "win32":
+        return
+    try:
+        raw = subprocess.check_output(
+            ["netstat", "-ano", "-p", "TCP"],
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+        )
+        text = raw.decode("mbcs", errors="replace")
+    except Exception:
+        return
+    suffix = f":{port}"
+    own_pid = os.getpid()
+    pids: set[int] = set()
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 5 or parts[0] != "TCP":
+            continue
+        if parts[3] != "LISTENING" or not parts[1].endswith(suffix):
+            continue
+        try:
+            pid = int(parts[-1])
+            if pid > 0 and pid != own_pid:
+                pids.add(pid)
+        except ValueError:
+            pass
+    for pid in pids:
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(pid)],
+                capture_output=True,
+                timeout=8,
+                check=False,
+            )
+        except Exception:
+            pass
+
+
 def build_cpp_server_command(
     model_id: str,
     model_dir: Path,
@@ -239,6 +578,8 @@ def build_cpp_server_command(
 
     omni_bin = find_llama_omni_server(runtime_root)
     llama_bin = find_llama_server(runtime_root)
+    # Cap CPU threads (prevents 32~64 OpenMP threads from starving Windows UI & audio callbacks)
+    cpu_threads = str(max(2, min(6, (os.cpu_count() or 8) // 4)))
 
     # 1. MiniCPM-o 4.5 requires `llama-omni-server` (`OpenBMB/llama.cpp-omni`) for full-duplex `/v1/stream/*`
     #    Note: vision/audio/tts/projector are initialized dynamically via `POST /v1/stream/omni_init`!
@@ -262,6 +603,12 @@ def build_cpp_server_command(
             str(ctx_size),
             "--n-gpu-layers",
             str(gpu_layers),
+            "--threads",
+            cpu_threads,
+            "--threads-batch",
+            cpu_threads,
+            "--threads-http",
+            "4",
             "--repeat-penalty",
             "1.05",
             "--temp",
@@ -283,6 +630,8 @@ def build_cpp_server_command(
             str(gpu_layers),
             "-c",
             str(ctx_size),
+            "-t",
+            cpu_threads,
             "--alias",
             model_id,
         ]
@@ -305,6 +654,7 @@ class LlamaOmniRuntimeManager:
         self,
         runtime_root: Path | None = None,
         *,
+        github_mirror: str | None = None,
         on_progress: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.runtime_root = Path(runtime_root) if runtime_root is not None else default_runtime_root()
@@ -312,16 +662,27 @@ class LlamaOmniRuntimeManager:
         self._on_progress = on_progress
         self._task: asyncio.Task[Any] | None = None
         self._cancel_ev = threading.Event()
+        env_mirror = os.environ.get("SKYDIVE_GITHUB_MIRROR")
+        self._github_mirror = normalize_mirror_mode(github_mirror if github_mirror is not None else env_mirror)
         self._state: dict[str, Any] = {
             "status": "idle",  # idle | downloading | installed | error | cancelled
             "target": "llama_omni",  # llama_omni | llama_cpp
             "backend": "cuda",
+            "githubMirror": self._github_mirror,
+            "activeMirror": "",
+            "speedBps": 0.0,
             "progress": 0.0,
             "downloadedBytes": 0,
             "totalBytes": 0,
             "message": "",
             "tag": "",
         }
+
+    def set_github_mirror(self, mirror: str | None) -> str:
+        norm = normalize_mirror_mode(mirror)
+        self._github_mirror = norm
+        self._state["githubMirror"] = norm
+        return norm
 
     def status(self) -> dict[str, Any]:
         is_downloading = self._task is not None and not self._task.done()
@@ -352,7 +713,16 @@ class LlamaOmniRuntimeManager:
             "has7z": _find_7z_executable() is not None,
             "repoUrl": OMNI_REPO_URL,
             "omniReleasesUrl": OMNI_RELEASES_PAGE,
+            "mirrorPresets": [
+                {"id": "auto", "label": "自动国内加速镜像（推荐 · 失败自动切换）"},
+                {"id": "https://cdn.gh-proxy.com/", "label": "cdn.gh-proxy.com（国内高速）"},
+                {"id": "https://cdn.gh-proxy.org/", "label": "cdn.gh-proxy.org"},
+                {"id": "https://hk.gh-proxy.org/", "label": "hk.gh-proxy.org（香港节点）"},
+                {"id": "https://edgeone.gh-proxy.org/", "label": "edgeone.gh-proxy.org"},
+                {"id": "direct", "label": "GitHub 官方直连（不使用代理）"},
+            ],
             **self._state,
+            "githubMirror": self._github_mirror,
             "status": cur_status,
         }
 
@@ -436,58 +806,74 @@ class LlamaOmniRuntimeManager:
                 return tag, name, str(a["browser_download_url"])
         raise RuntimeError("未在 tc-mb/llama.cpp-omni 最新 Release 中找到 Windows x64 预编译包")
 
-    def _download_file(self, url: str, dest: Path, *, progress_start: float, progress_span: float, label: str) -> None:
-        req = urllib.request.Request(url, headers={"User-Agent": "MiniSkydive/0.3"})
-        with urllib.request.urlopen(req, timeout=45) as resp, dest.open("wb") as out:
-            total_len = int(resp.headers.get("Content-Length") or 0)
-            done_len = 0
-            last_report = time.monotonic()
-            while True:
-                if self._cancel_ev.is_set():
-                    raise RuntimeError("cancelled")
-                chunk = resp.read(256 * 1024)
-                if not chunk:
-                    break
-                out.write(chunk)
-                done_len += len(chunk)
-                now = time.monotonic()
-                if now - last_report >= 0.35:
-                    last_report = now
-                    frac = (done_len / max(1, total_len)) if total_len > 0 else 0.5
-                    self._emit(
-                        downloadedBytes=done_len,
-                        totalBytes=total_len,
-                        progress=round(min(0.95, progress_start + frac * progress_span), 4),
-                        message=f"正在下载 {label} ({done_len / (1024**2):.1f} / {total_len / (1024**2):.1f} MB)...",
-                    )
+    def _download_file(
+        self,
+        url: str,
+        dest: Path,
+        *,
+        filename: str,
+        progress_start: float,
+        progress_span: float,
+        label: str,
+    ) -> str:
+        def _on_prog(mirror_label: str, done_len: int, total_len: int, speed_bps: float) -> None:
+            frac = (done_len / max(1, total_len)) if total_len > 0 else 0.0
+            speed_str = f" · {speed_bps / (1024**2):.2f} MB/s" if speed_bps > 0 else ""
+            if total_len > 0:
+                size_str = f"{done_len / (1024**2):.1f} / {total_len / (1024**2):.1f} MB"
+            elif done_len > 0:
+                size_str = f"{done_len / (1024**2):.1f} MB"
+            else:
+                size_str = "连接中"
+            self._emit(
+                activeMirror=mirror_label,
+                downloadedBytes=done_len,
+                totalBytes=total_len,
+                speedBps=round(speed_bps, 1),
+                progress=round(min(0.95, progress_start + frac * progress_span), 4),
+                message=f"正在通过 {mirror_label} 下载 {label} ({size_str}{speed_str})...",
+            )
+
+        return download_with_mirror_fallback(
+            url,
+            dest,
+            filename=filename,
+            mirror_mode=self._github_mirror,
+            cancel_ev=self._cancel_ev,
+            on_progress=_on_prog,
+        )
 
     def _install_llama_cpp_sync(self, backend: str) -> None:
         tag, asset_list = self._resolve_llama_cpp_win_assets(backend)
         self._emit(tag=tag, message=f"已定位 llama-server {tag}（共 {len(asset_list)} 个包），开始下载...")
 
+        cache_dir = self.runtime_root / ".dl_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
         staging_dir = self.runtime_root / ".staging_llama_cpp"
         final_dir = self.runtime_root / "llama-cpp"
         shutil.rmtree(staging_dir, ignore_errors=True)
         staging_dir.mkdir(parents=True, exist_ok=True)
 
         total_assets = len(asset_list)
+        downloaded_parts: list[Path] = []
         try:
             for idx, (fname, url) in enumerate(asset_list):
                 if self._cancel_ev.is_set():
                     raise RuntimeError("cancelled")
-                zip_path = staging_dir / f".{fname}.part"
+                zip_path = cache_dir / f"{fname}.part"
                 span = 0.85 / total_assets
                 self._download_file(
                     url,
                     zip_path,
+                    filename=fname,
                     progress_start=0.05 + idx * span,
                     progress_span=span * 0.85,
                     label=f"{fname} ({idx + 1}/{total_assets})",
                 )
+                downloaded_parts.append(zip_path)
                 self._emit(message=f"正在解压 ({idx + 1}/{total_assets}) {fname} ...")
                 with zipfile.ZipFile(zip_path, "r") as zf:
                     zf.extractall(staging_dir)
-                zip_path.unlink(missing_ok=True)
 
             # Strictly verify binary + required CUDA runtime DLLs BEFORE moving out of staging!
             exe_name = _exe_name("llama-server")
@@ -507,86 +893,132 @@ class LlamaOmniRuntimeManager:
                 json.dumps({"target": "llama_cpp", "backend": backend, "tag": tag}, ensure_ascii=False),
                 encoding="utf-8",
             )
+            for p in downloaded_parts:
+                p.unlink(missing_ok=True)
         except Exception:
             shutil.rmtree(staging_dir, ignore_errors=True)
             raise
 
+    @staticmethod
+    def _find_extracted_omni_binary(search_root: Path) -> Path | None:
+        omni_name = _exe_name("llama-omni-server")
+        srv_name = _exe_name("llama-server")
+        direct = search_root / "_internal" / "resources" / "build" / "bin" / "Release" / srv_name
+        if direct.is_file() and _has_omni_library(direct):
+            return direct
+        # 1. Explicit llama-omni-server executable
+        found = next((p for p in search_root.rglob(omni_name) if p.is_file()), None)
+        if found is not None:
+            return found
+        # 2. Comni llama-server executable paired with omni.dll / libomni.*
+        for cand in search_root.rglob(srv_name):
+            if cand.is_file() and _has_omni_library(cand):
+                return cand
+        # 3. Last resort inside Comni archive: any llama-server executable
+        return next((p for p in search_root.rglob(srv_name) if p.is_file()), None)
+
     def _install_llama_omni_sync(self) -> None:
         seven_zip = _find_7z_executable()
-        if not seven_zip:
-            raise RuntimeError(
-                "未检测到 7z 解包工具，无法自动从 Comni-Setup-win64.exe 提取 llama-omni-server.exe。"
-                "请安装 7-Zip，或点击「打开 llama.cpp-omni 发布页」手动安装 Comni 后点击刷新。"
-            )
         tag, fname, url = self._resolve_omni_win_asset()
         self._emit(tag=tag, message=f"已定位 OpenBMB/llama.cpp-omni {tag} ({fname})，开始下载...")
 
+        cache_dir = self.runtime_root / ".dl_cache"
+        cache_dir.mkdir(parents=True, exist_ok=True)
         staging_dir = self.runtime_root / ".staging_omni"
         extract_dir = staging_dir / "extracted"
+        inno_dir = staging_dir / "inno_install"
         final_dir = self.runtime_root / "omni"
         shutil.rmtree(staging_dir, ignore_errors=True)
         extract_dir.mkdir(parents=True, exist_ok=True)
 
+        pkg_path = cache_dir / f"{fname}.part"
         try:
-            pkg_path = staging_dir / fname
-            self._download_file(url, pkg_path, progress_start=0.05, progress_span=0.72, label=fname)
-            self._emit(progress=0.80, message=f"正在从 {fname} 提取 llama-omni-server.exe 及 CUDA 依赖库...")
+            self._download_file(
+                url,
+                pkg_path,
+                filename=fname,
+                progress_start=0.05,
+                progress_span=0.72,
+                label=fname,
+            )
+            self._emit(progress=0.80, message=f"正在从 {fname} 提取全双工引擎与 CUDA/Omni 依赖库...")
+
+            omni_exe: Path | None = None
+            active_extract_root = extract_dir
 
             if fname.lower().endswith(".zip"):
                 with zipfile.ZipFile(pkg_path, "r") as zf:
                     zf.extractall(extract_dir)
+                omni_exe = self._find_extracted_omni_binary(extract_dir)
             else:
-                # 7z extracts NSIS / Inno / 7z-SFX installers directly without launching GUI
-                proc = subprocess.run(
-                    [seven_zip, "x", "-y", f"-o{extract_dir}", str(pkg_path)],
-                    capture_output=True,
-                    text=True,
-                    timeout=240,
-                    check=False,
-                )
-                # Some NSIS Electron/Comni installers nest an inner `app-64.7z` archive
-                for nested in list(extract_dir.rglob("*.7z")) + list(extract_dir.rglob("*.zip")):
-                    sub_out = nested.parent / (nested.stem + "_unpacked")
-                    sub_out.mkdir(exist_ok=True)
+                # Step A: try 7z first when available (works for NSIS / 7z-SFX archives)
+                if seven_zip:
                     subprocess.run(
-                        [seven_zip, "x", "-y", f"-o{sub_out}", str(nested)],
+                        [seven_zip, "x", "-y", f"-o{extract_dir}", str(pkg_path)],
                         capture_output=True,
                         text=True,
                         timeout=240,
                         check=False,
                     )
-                if proc.returncode not in (0, 1) and not any(extract_dir.rglob("*.exe")):
-                    raise RuntimeError(f"7z 解包失败 (rc={proc.returncode}): {(proc.stderr or proc.stdout)[:200]}")
+                    for nested in list(extract_dir.rglob("*.7z")) + list(extract_dir.rglob("*.zip")):
+                        sub_out = nested.parent / (nested.stem + "_unpacked")
+                        sub_out.mkdir(exist_ok=True)
+                        subprocess.run(
+                            [seven_zip, "x", "-y", f"-o{sub_out}", str(nested)],
+                            capture_output=True,
+                            text=True,
+                            timeout=240,
+                            check=False,
+                        )
+                    omni_exe = self._find_extracted_omni_binary(extract_dir)
 
-            # Locate llama-omni-server.exe (or Comni's omni-enabled llama-server.exe)
-            omni_exe = next(
-                (p for p in extract_dir.rglob(_exe_name("llama-omni-server")) if p.is_file()),
-                None,
-            )
-            if omni_exe is None:
-                # Comni bundles its omni-patched binary either as llama-omni-server.exe or llama-server.exe
-                cand_server = next(
-                    (p for p in extract_dir.rglob(_exe_name("llama-server")) if p.is_file()),
-                    None,
-                )
-                if cand_server is not None:
-                    omni_exe = cand_server
-            if omni_exe is None:
-                raise RuntimeError("已解包 Comni 安装包，但未在其中找到 llama-omni-server.exe / llama-server.exe")
+                # Step B: Official Comni-Setup-*.exe is an Inno Setup 6.x installer (which 7z cannot unpack).
+                # Run Inno Setup silently into an isolated staging dir (zero 7-Zip dependency required!).
+                if omni_exe is None and sys.platform == "win32":
+                    self._emit(progress=0.84, message=f"检测到 Inno Setup 安装包，正在静默解包 {fname}...")
+                    inno_dir.mkdir(parents=True, exist_ok=True)
+                    inno_exe = staging_dir / fname
+                    shutil.copy2(pkg_path, inno_exe)
+                    proc = subprocess.run(
+                        [
+                            str(inno_exe),
+                            "/VERYSILENT",
+                            "/SUPPRESSMSGBOXES",
+                            "/NORESTART",
+                            "/SP-",
+                            "/CURRENTUSER",
+                            "/NOICONS",
+                            f"/DIR={inno_dir}",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        timeout=300,
+                        check=False,
+                    )
+                    omni_exe = self._find_extracted_omni_binary(inno_dir)
+                    active_extract_root = inno_dir
+                    if omni_exe is None:
+                        raise RuntimeError(
+                            f"Inno Setup 静默提取失败 (rc={proc.returncode})，"
+                            "请点击「打开 llama.cpp-omni 发布页」手动安装 Comni 后点击刷新。"
+                        )
 
-            self._emit(progress=0.92, message="正在整理可执行文件与全部动态链接库...")
+            if omni_exe is None:
+                raise RuntimeError("已解包 Comni 安装包，但未在其中找到 llama-omni-server.exe / llama-server.exe（含 omni.dll）")
+
+            self._emit(progress=0.92, message="正在整理可执行文件与全部动态链接库（含 omni.dll / CUDA DLL）...")
             out_dir = staging_dir / "ready"
             out_dir.mkdir(parents=True, exist_ok=True)
             src_bin_dir = omni_exe.parent
-            # Copy the binary (normalized to llama-omni-server.exe) + all sibling DLLs
+            # Copy the binary (normalized to llama-omni-server.exe) + all sibling DLLs (including omni.dll)
             dst_exe = out_dir / _exe_name("llama-omni-server")
             shutil.copy2(omni_exe, dst_exe)
             for sibling in src_bin_dir.glob("*.dll"):
                 shutil.copy2(sibling, out_dir / sibling.name)
-            # Also collect any CUDA/runtime DLLs placed in sibling dirs inside the extracted tree
-            for dll in extract_dir.rglob("*.dll"):
+            # Also collect any omni/CUDA/runtime DLLs placed in sibling dirs inside the extracted tree
+            for dll in active_extract_root.rglob("*.dll"):
                 low = dll.name.lower()
-                if any(k in low for k in ("ggml", "llama", "cudart", "cublas", "vulkan", "vcruntime", "msvcp", "omp")):
+                if any(k in low for k in ("omni", "ggml", "llama", "cudart", "cublas", "vulkan", "vcruntime", "msvcp", "omp")):
                     target_dll = out_dir / dll.name
                     if not target_dll.exists():
                         shutil.copy2(dll, target_dll)
@@ -600,12 +1032,22 @@ class LlamaOmniRuntimeManager:
                 json.dumps({"target": "llama_omni", "tag": tag, "source": fname}, ensure_ascii=False),
                 encoding="utf-8",
             )
+            pkg_path.unlink(missing_ok=True)
         finally:
             shutil.rmtree(staging_dir, ignore_errors=True)
 
-    async def start_download(self, *, backend: str = "cuda", target: str = "llama_omni") -> dict[str, Any]:
+    async def start_download(
+        self,
+        *,
+        backend: str = "cuda",
+        target: str = "llama_omni",
+        mirror: str | None = None,
+    ) -> dict[str, Any]:
         if self._task is not None and not self._task.done():
             return {"ok": True, "alreadyDownloading": True, "runtime": self.status()}
+
+        if mirror is not None and str(mirror).strip():
+            self.set_github_mirror(mirror)
 
         norm_target = "llama_cpp" if target.strip().lower() in ("llama_cpp", "llama-server", "vlm") else "llama_omni"
         norm_backend = "vulkan" if backend.strip().lower() == "vulkan" else "cuda"
@@ -614,6 +1056,8 @@ class LlamaOmniRuntimeManager:
             status="downloading",
             target=norm_target,
             backend=norm_backend,
+            activeMirror="",
+            speedBps=0.0,
             progress=0.02,
             downloadedBytes=0,
             totalBytes=0,

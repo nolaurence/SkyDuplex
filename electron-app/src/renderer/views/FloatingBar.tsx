@@ -94,11 +94,17 @@ export function FloatingBar({ isDark }: { isDark: boolean }) {
       },
       onTranscript: (role, text) => {
         window.skydiveBridge?.broadcastCaption({ role, text });
+        if (text.trim()) {
+          setVoiceNote(role === "assistant" ? `AI：${text.trim()}` : `你：${text.trim()}`);
+        }
       },
       onMicLevel: (lvl) => setMicLevel(lvl),
       onConnectionState: (st, detail) => {
         setVoiceActive(st === "connected" || st === "connecting");
         setVoiceNote(detail || st);
+        if (st === "error" && detail) {
+          setSummary(detail);
+        }
         if (st === "connected") {
           setEngineState((prev) => (prev === "idle" ? "listening" : prev));
           client.send({

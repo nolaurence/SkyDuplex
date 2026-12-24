@@ -372,6 +372,11 @@ def test_llama_omni_cpp_runner_and_gguf_catalog(tmp_path: Path, monkeypatch):
     assert by_id["baichuan-omni-1.5"].huggingface_repo == ""
 
     # 2. Verify CUDA DLL verification & premature-ready suppression during download
+    # Isolate from real host Comni install in %LOCALAPPDATA%\Comni during unit test
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "isolated_localapp"))
+    monkeypatch.setenv("PROGRAMFILES", str(tmp_path / "isolated_progfiles"))
+    monkeypatch.delenv("SKYDIVE_LLAMA_OMNI_BIN", raising=False)
+    monkeypatch.delenv("SKYDIVE_LLAMA_SERVER_BIN", raising=False)
     rt_dir = tmp_path / "rt"
     llama_dir = rt_dir / "llama-cpp"
     llama_dir.mkdir(parents=True)
@@ -550,4 +555,224 @@ def test_trusted_origin_cors_headers_and_preflight(tmp_path: Path, monkeypatch):
         r_bad = client.get("/v1/models/local", headers={"Origin": "https://evil.example"})
         assert r_bad.status_code == 403
         assert "access-control-allow-origin" not in r_bad.headers
+
+
+def test_github_mirror_chain_magic_and_fallback(tmp_path: Path):
+    from skydive_agent.models.llama_omni_runner import (
+        GITHUB_MIRROR_CHAIN,
+        build_github_mirror_candidates,
+        download_with_mirror_fallback,
+        normalize_mirror_mode,
+        validate_download_magic,
+    )
+
+    gh_url = "https://github.com/tc-mb/llama.cpp-omni/releases/download/v1.0.22/Comni-Setup-1.0.22-win64.exe"
+
+    # 1. URL assembly for auto, direct, and custom mirror prefix
+    auto_cands = build_github_mirror_candidates(gh_url, "auto")
+    assert len(auto_cands) == len(GITHUB_MIRROR_CHAIN)
+    assert auto_cands[0] == ("cdn.gh-proxy.com", f"https://cdn.gh-proxy.com/{gh_url}")
+    assert auto_cands[1] == ("cdn.gh-proxy.org", f"https://cdn.gh-proxy.org/{gh_url}")
+    assert auto_cands[2] == ("hk.gh-proxy.org", f"https://hk.gh-proxy.org/{gh_url}")
+    assert auto_cands[3] == ("edgeone.gh-proxy.org", f"https://edgeone.gh-proxy.org/{gh_url}")
+    assert auto_cands[4] == ("github.com 直连", gh_url)
+
+    direct_cands = build_github_mirror_candidates(gh_url, "direct")
+    assert direct_cands == [("github.com 直连", gh_url)]
+
+    custom_cands = build_github_mirror_candidates(gh_url, "https://my-mirror.example")
+    assert custom_cands[0] == ("my-mirror.example", f"https://my-mirror.example/{gh_url}")
+    assert custom_cands[-1] == ("github.com 直连", gh_url)
+    assert normalize_mirror_mode("cdn.gh-proxy.com") == "https://cdn.gh-proxy.com/"
+
+    # 2. Magic header & HTML page rejection
+    assert validate_download_magic("Comni-Setup.exe", b"MZ\x90\x00test", "application/octet-stream") is None
+    assert validate_download_magic("llama.zip", b"PK\x03\x04test", "application/zip") is None
+    assert validate_download_magic("Comni-Setup.exe", b"<!DOCTYPE html><html>404</html>", "text/html") is not None
+    assert validate_download_magic("Comni-Setup.exe", b"<html>bad proxy</html>", "application/octet-stream") is not None
+    assert validate_download_magic("Comni-Setup.exe", b"NOT_MZ_DATA", "application/octet-stream") is not None
+    assert validate_download_magic("llama.zip", b"MZ_NOT_ZIP", "application/octet-stream") is not None
+
+    # 3. Auto-fallback when node 1 returns HTML error page, node 2 times out, node 3 serves valid EXE with HTTP 206 resume
+    class _FakeResp:
+        def __init__(self, payload: bytes, *, status: int = 200, headers: dict[str, str] | None = None) -> None:
+            self._buf = io.BytesIO(payload)
+            self.status = status
+            self.headers = headers or {"Content-Length": str(len(payload))}
+
+        def read(self, n: int = -1) -> bytes:
+            return self._buf.read(n)
+
+        def __enter__(self) -> "_FakeResp":
+            return self
+
+        def __exit__(self, *_a: Any) -> None:
+            return None
+
+    attempted_urls: list[str] = []
+    seen_ranges: list[str | None] = []
+    full_exe = b"MZ\x90\x00" + (b"X" * 2048)
+
+    def _fake_urlopen(req: Any, timeout: float = 45.0) -> _FakeResp:
+        u = req.full_url
+        attempted_urls.append(u)
+        rng = req.get_header("Range")
+        seen_ranges.append(rng)
+        if "cdn.gh-proxy.com" in u:
+            return _FakeResp(b"<!DOCTYPE html><html>502 Bad Gateway</html>", headers={"Content-Type": "text/html"})
+        if "cdn.gh-proxy.org" in u:
+            raise TimeoutError("timed out")
+        if "hk.gh-proxy.org" in u:
+            if rng and rng.startswith("bytes="):
+                start = int(rng.split("=")[1].split("-")[0])
+                tail = full_exe[start:]
+                return _FakeResp(
+                    tail,
+                    status=206,
+                    headers={
+                        "Content-Type": "application/octet-stream",
+                        "Content-Length": str(len(tail)),
+                        "Content-Range": f"bytes {start}-{len(full_exe) - 1}/{len(full_exe)}",
+                    },
+                )
+            return _FakeResp(full_exe, headers={"Content-Type": "application/octet-stream", "Content-Length": str(len(full_exe))})
+        raise AssertionError(f"Unexpected fallback url: {u}")
+
+    # Pre-seed a valid partial file (first 512 bytes) to verify HTTP 206 Range resume on hk.gh-proxy.org
+    dest_file = tmp_path / "Comni-Setup-1.0.22-win64.exe.part"
+    dest_file.write_bytes(full_exe[:512])
+
+    # Because node 1 returns status 200 HTML -> rejected without corrupting partial file; node 2 times out; node 3 resumes via 206!
+    progress_mirrors: list[str] = []
+    used_mirror = download_with_mirror_fallback(
+        gh_url,
+        dest_file,
+        filename="Comni-Setup-1.0.22-win64.exe",
+        mirror_mode="auto",
+        on_progress=lambda m, _d, _t, _s: progress_mirrors.append(m),
+        urlopen_fn=_fake_urlopen,
+    )
+    assert used_mirror == "hk.gh-proxy.org"
+    assert dest_file.read_bytes() == full_exe
+    assert len(attempted_urls) == 3
+    assert any(r == "bytes=512-" for r in seen_ranges)
+    assert "hk.gh-proxy.org" in progress_mirrors
+
+    # 4. Verify `/v1/models/local/config` accepts & persists github_mirror in runtime status
+    app = _make_test_app(tmp_path)
+    app.state.model_manager.set_models_root(tmp_path / "m_mirror", persist=False)
+    with TestClient(app) as client:
+        r_cfg = client.post("/v1/models/local/config", json={"github_mirror": "https://hk.gh-proxy.org/"})
+        assert r_cfg.status_code == 200
+        body = r_cfg.json()
+        assert body["ok"] is True
+        assert body["runtime"]["githubMirror"] == "https://hk.gh-proxy.org/"
+        # Reset back to auto so host user config stays at default auto
+        r_reset = client.post("/v1/models/local/config", json={"github_mirror": "auto"})
+        assert r_reset.status_code == 200 and r_reset.json()["runtime"]["githubMirror"] == "auto"
+
+
+def test_comni_omni_dll_detection_and_plain_llama_exclusion(tmp_path: Path, monkeypatch):
+    import sys
+    from skydive_agent.models.llama_omni_runner import (
+        LlamaOmniRuntimeManager,
+        find_llama_omni_server,
+        find_llama_server,
+    )
+
+    # Isolate from real host Comni / PATH / env vars
+    fake_local_app = tmp_path / "localappdata"
+    fake_prog_files = tmp_path / "progfiles"
+    fake_local_app.mkdir()
+    fake_prog_files.mkdir()
+    monkeypatch.setenv("LOCALAPPDATA", str(fake_local_app))
+    monkeypatch.setenv("PROGRAMFILES", str(fake_prog_files))
+    monkeypatch.delenv("SKYDIVE_LLAMA_OMNI_BIN", raising=False)
+    monkeypatch.delenv("SKYDIVE_LLAMA_SERVER_BIN", raising=False)
+    monkeypatch.setenv("PATH", "")
+
+    rt_root = tmp_path / "rt_empty"
+    rt_root.mkdir()
+
+    # 1. Plain `llama-server.exe` WITHOUT `omni.dll` must NOT be misclassified as full-duplex omni
+    plain_dir = rt_root / "llama-cpp"
+    plain_dir.mkdir()
+    srv_name = "llama-server.exe" if sys.platform == "win32" else "llama-server"
+    plain_exe = plain_dir / srv_name
+    plain_exe.write_bytes(b"MZ")
+    if sys.platform == "win32":
+        (plain_dir / "ggml-cuda.dll").write_bytes(b"MZ")
+        (plain_dir / "cudart64_12.dll").write_bytes(b"MZ")
+        (plain_dir / "cublas64_12.dll").write_bytes(b"MZ")
+
+    assert find_llama_omni_server(rt_root) is None
+    assert find_llama_server(rt_root) == plain_exe
+
+    # 2. Official Comni layout (`%LOCALAPPDATA%\Comni\_internal\resources\build\bin\Release\llama-server.exe` + `omni.dll`)
+    rt_comni_only = tmp_path / "rt_comni_only"
+    rt_comni_only.mkdir()
+    comni_bin_dir = (
+        (fake_local_app / "Comni" if sys.platform == "win32" else rt_comni_only / "omni")
+        / "_internal"
+        / "resources"
+        / "build"
+        / "bin"
+        / "Release"
+    )
+    comni_bin_dir.mkdir(parents=True)
+    comni_exe = comni_bin_dir / srv_name
+    comni_exe.write_bytes(b"MZ")
+    if sys.platform == "win32":
+        (comni_bin_dir / "omni.dll").write_bytes(b"MZ")
+        (comni_bin_dir / "llama.dll").write_bytes(b"MZ")
+        (comni_bin_dir / "ggml-cuda.dll").write_bytes(b"MZ")
+        # Missing CUDA DLLs -> must NOT pass yet
+        assert find_llama_omni_server(rt_comni_only) is None
+        (comni_bin_dir / "cudart64_12.dll").write_bytes(b"MZ")
+        (comni_bin_dir / "cublas64_12.dll").write_bytes(b"MZ")
+        (comni_bin_dir / "cublasLt64_12.dll").write_bytes(b"MZ")
+    else:
+        (comni_bin_dir / "libomni.so").write_bytes(b"ELF")
+
+    detected_omni = find_llama_omni_server(rt_comni_only)
+    assert detected_omni == comni_exe
+    # Comni's omni-patched llama-server also satisfies find_llama_server fallback when no separate llama-cpp is installed
+    assert find_llama_server(rt_comni_only) == comni_exe
+
+    st = LlamaOmniRuntimeManager(runtime_root=rt_comni_only).status()
+    assert st["hasFullDuplexOmni"] is True
+    assert st["hasLlamaServer"] is True
+    assert st["installed"] is True
+    assert st["omniServerPath"] == str(comni_exe)
+
+
+def test_voice_cua_intent_router_and_fast_open_app():
+    from skydive_agent.models.omni_bridge import classify_voice_cua_intent
+
+    # Single-step app launch hits fast path -> open_app chrome
+    cmds = match_fast_path_commands("帮我打开谷歌浏览器")
+    assert cmds is not None and cmds[0].verb == "open_app" and cmds[0].args["text"] == "chrome"
+
+    cmds_ch = match_fast_path_commands("打开Chrome")
+    assert cmds_ch is not None and cmds_ch[0].verb == "open_app" and cmds_ch[0].args["text"] == "chrome"
+
+    # Voice side-channel intent routing
+    assert classify_voice_cua_intent("你好") is None
+    assert classify_voice_cua_intent("你现在看到我打开的是什么") is None
+    assert classify_voice_cua_intent("你断句太快了放慢一点") is None
+
+    r_open = classify_voice_cua_intent("帮我打开 Chrome")
+    assert r_open is not None and r_open["name"] == "run_cua" and r_open["arguments"]["mode"] == "fast"
+
+    r_search = classify_voice_cua_intent("帮我打开浏览器搜索今天的天气")
+    assert r_search is not None and r_search["name"] == "run_cua" and r_search["arguments"]["mode"] == "auto"
+
+    r_steer = classify_voice_cua_intent("不对，点左边那个")
+    assert r_steer is not None and r_steer["name"] == "steer_cua"
+
+    r_stop = classify_voice_cua_intent("停一下")
+    assert r_stop is not None and r_stop["name"] == "stop_cua"
+
+    r_cfm = classify_voice_cua_intent("确认执行")
+    assert r_cfm is not None and r_cfm["name"] == "confirm_cua" and r_cfm["arguments"]["approved"] is True
 

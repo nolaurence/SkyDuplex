@@ -530,13 +530,20 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             )
             await ws.close(code=1011)
             return
-        server_url, mdir, mid = active
+        if len(active) == 4:
+            server_url, mdir, mid, shared_state = active
+        else:
+            server_url, mdir, mid = active
+            shared_state = None
         bridge = LocalOmniDuplexBridge(
             ws,
             server_base_url=server_url,
             model_dir=mdir,
             model_id=mid,
+            shared_state=shared_state,
             http_client=getattr(app.state, "omni_http_client", None),
+            asr=None if getattr(app.state, "omni_bridge_override", None) else rt.asr,
+            vad_cfg=rt.cfg.vad,
         )
         await bridge.run()
 
@@ -572,7 +579,13 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             body = {}
         backend = str(body.get("backend") or "cuda").strip().lower()
         target = str(body.get("target") or "llama_omni").strip().lower()
-        return JSONResponse(await model_manager.runtime_mgr.start_download(backend=backend, target=target))
+        mirror_raw = body.get("github_mirror") or body.get("githubMirror") or body.get("mirror")
+        mirror = str(mirror_raw).strip() if isinstance(mirror_raw, str) and mirror_raw.strip() else None
+        if mirror is not None:
+            model_manager.set_github_mirror(mirror, persist=True)
+        return JSONResponse(
+            await model_manager.runtime_mgr.start_download(backend=backend, target=target, mirror=mirror)
+        )
 
     async def local_runtime_cancel(_req: Request) -> JSONResponse:
         return JSONResponse(await model_manager.runtime_mgr.cancel_download())
@@ -585,13 +598,20 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         except Exception:
             body = {}
         raw_root = body.get("models_root") or body.get("modelsRoot")
-        if not isinstance(raw_root, str) or not raw_root.strip():
-            return JSONResponse({"ok": False, "error": "缺少有效的 models_root 目录路径"}, status_code=400)
+        raw_mirror = body.get("github_mirror") or body.get("githubMirror") or body.get("runtimeMirror")
+        has_root = isinstance(raw_root, str) and bool(raw_root.strip())
+        has_mirror = isinstance(raw_mirror, str) and bool(raw_mirror.strip())
+        if not has_root and not has_mirror:
+            return JSONResponse({"ok": False, "error": "缺少有效的 models_root 或 github_mirror 配置"}, status_code=400)
         try:
-            listing = model_manager.set_models_root(raw_root)
+            listing = model_manager.list_models()
+            if has_root:
+                listing = model_manager.set_models_root(raw_root)
+            if has_mirror:
+                listing = model_manager.set_github_mirror(raw_mirror)
             return JSONResponse({"ok": True, **listing})
         except Exception as exc:
-            return JSONResponse({"ok": False, "error": f"无法设置模型目录：{exc}"}, status_code=400)
+            return JSONResponse({"ok": False, "error": f"无法更新本地模型配置：{exc}"}, status_code=400)
 
     async def local_models_download(req: Request) -> JSONResponse:
         model_id = req.path_params.get("model_id", "")

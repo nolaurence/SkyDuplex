@@ -3,22 +3,29 @@
 Exposes `WS /v1/local-omni/ws` on Python Sidecar so Electron's `RealtimeVoiceManager` (`local_omni`)
 can stream 16kHz PCM16 microphone audio + low-FPS JPEG screen frames + barge-in interrupts directly
 into `llama-omni-server`'s native HTTP SSE protocol:
-  - `POST /v1/stream/omni_init`
+  - `POST /v1/stream/omni_init`             (called ONCE per llama-server process lifetime!)
+  - `POST /v1/stream/update_session_config` (called on subsequent reconnects / session resets)
   - `POST /v1/stream/prefill`
   - `POST /v1/stream/decode` (SSE)
   - `POST /v1/stream/break`
-and receive streaming text + 24kHz PCM16 synthesized TTS audio (`tts_wav/wav_*.wav`) back over WS!
+and receive streaming text + 24kHz PCM16 synthesized TTS audio (`tts_wav/wav_*.wav` or
+`round_NNN/tts_wav/wav_*.wav`) back over WS without blocking the receive loop.
 """
 from __future__ import annotations
 
 import asyncio
 import base64
+import copy
 import io
 import json
 import os
 import re
 import shutil
+import sys
 import tempfile
+import time
+import urllib.error
+import urllib.request
 import wave
 from pathlib import Path
 from typing import Any
@@ -28,10 +35,65 @@ import numpy as np
 from PIL import Image
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
+from ..audio.vad import make_vad
+from ..config import VADConfig
+from ..sidecar.fast_path import match_fast_path_commands
+
 _AUDIO_IN_SR = 16000
 _AUDIO_OUT_SR = 24000
 _CHUNK_BYTES_1S = _AUDIO_IN_SR * 2  # 1.0s of 16kHz mono PCM16
+_MAX_BUFFERED_BYTES = _CHUNK_BYTES_1S * 3  # Cap backlog to 3s to prevent latency drift
 _TOOL_TAG_RE = re.compile(r"<tool>\s*(\{.*?\})\s*</tool>", re.DOTALL | re.IGNORECASE)
+_WAV_IDX_RE = re.compile(r"wav_(\d+)")
+
+# Default duplex turn-taking tuning: gently raise `listen_prob_scale` from 1.0 to 1.12
+# (1.5+ makes MiniCPM-o stay stuck in LISTEN forever) + 2-chunk startup protection.
+_DEFAULT_LISTEN_PROB_SCALE = 1.12
+_DEFAULT_FORCE_LISTEN_COUNT = 2
+
+_STOP_INTENT_RE = re.compile(
+    r"^(?:停|停下|停一下|停下来|别动|别点了|停止|停止操作|取消任务|全部停止|急停|stop|abort|cancel)$",
+    re.IGNORECASE,
+)
+_CONFIRM_YES_RE = re.compile(r"^(?:确认|确认执行|同意|批准|好的执行|是的确认|confirm|approve)$", re.IGNORECASE)
+_CONFIRM_NO_RE = re.compile(r"^(?:取消|拒绝|不确认|别执行|不要删除|不要付款|reject|deny)$", re.IGNORECASE)
+_STEER_INTENT_RE = re.compile(
+    r"(?:不对|不是这个|点错了|换一个|点左边|点右边|点上面|点下面|往左一点|往右一点|再往下|再往上|点旁边)",
+    re.IGNORECASE,
+)
+_QUESTION_ONLY_RE = re.compile(
+    r"(?:这是什么|是什么|看到什么|打开的是什么|什么意思|为什么|怎么样|你好|哈喽|嗨|谢谢|太快了|放慢|慢一点|听得到吗|能听到吗)",
+    re.IGNORECASE,
+)
+_ACTION_VERB_RE = re.compile(
+    r"(?:打开|启动|开启|关闭|关掉|退出|点击|点一下|双击|右键|搜索|搜一下|查一下|输入|打字|发送|新建|"
+    r"创建|删除|最小化|最大化|切换|滚动|往下|往上|返回|刷新|复制|粘贴|撤回|撤销|保存|截图|帮我|给我|"
+    r"open\s+|click\s+|search\s+|close\s+|type\s+|scroll\s+)",
+    re.IGNORECASE,
+)
+
+
+def classify_voice_cua_intent(transcript: str) -> dict[str, Any] | None:
+    """Classify a side-channel ASR user transcript into a non-blocking CUA tool call (or None for chit-chat)."""
+    cleaned = re.sub(r"[。，！？,.!?~～\s]+$", "", (transcript or "").strip()).strip()
+    if len(cleaned) < 2:
+        return None
+    if _STOP_INTENT_RE.fullmatch(cleaned):
+        return {"name": "stop_cua", "arguments": {"reason": f"voice_stop:{cleaned}"}}
+    if _CONFIRM_YES_RE.fullmatch(cleaned):
+        return {"name": "confirm_cua", "arguments": {"approved": True}}
+    if _CONFIRM_NO_RE.fullmatch(cleaned):
+        return {"name": "confirm_cua", "arguments": {"approved": False}}
+    if match_fast_path_commands(cleaned) is not None:
+        return {"name": "run_cua", "arguments": {"intent": cleaned, "mode": "fast"}}
+    if _STEER_INTENT_RE.search(cleaned):
+        return {"name": "steer_cua", "arguments": {"feedback": cleaned}}
+    # Skip pure greetings / screen questions (e.g. "你现在看到我打开的是什么", "太快了放慢一点")
+    if _QUESTION_ONLY_RE.search(cleaned):
+        return None
+    if _ACTION_VERB_RE.search(cleaned):
+        return {"name": "run_cua", "arguments": {"intent": cleaned, "mode": "auto"}}
+    return None
 
 
 def write_pcm16_wav(path: Path, pcm16_bytes: bytes, sample_rate: int = _AUDIO_IN_SR) -> Path:
@@ -117,6 +179,46 @@ def extract_tool_calls(text: str) -> list[dict[str, Any]]:
     return calls
 
 
+def _post_json_stdlib(url: str, body: dict[str, Any], timeout_s: float = 120.0) -> tuple[int, str]:
+    """One-shot HTTP/1.1 POST via stdlib `urllib` (no proxy, Connection: close).
+
+    Mirrors Comni's own workaround for Windows `llama-server` returning a bare 502 on the very
+    first POST sent over `httpx/h11` persistent connections.
+    """
+    data = json.dumps(body, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method="POST",
+        headers={
+            "Content-Type": "application/json",
+            "Connection": "close",
+            "User-Agent": "MiniSkydive/0.3",
+        },
+    )
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(req, timeout=timeout_s) as resp:
+            return int(resp.status), resp.read().decode("utf-8", errors="replace")
+    except urllib.error.HTTPError as exc:
+        try:
+            err_text = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            err_text = str(exc)
+        return int(exc.code), err_text
+
+
+def _get_health_stdlib(url: str, timeout_s: float = 2.0) -> int:
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(url, timeout=timeout_s) as resp:
+            return int(resp.status)
+    except urllib.error.HTTPError as exc:
+        return int(exc.code)
+    except Exception:
+        return 0
+
+
 class LocalOmniDuplexBridge:
     """Bridges one Electron WebSocket (`/v1/local-omni/ws`) to local `llama-omni-server` HTTP SSE."""
 
@@ -127,80 +229,267 @@ class LocalOmniDuplexBridge:
         server_base_url: str,
         model_dir: Path,
         model_id: str = "minicpm-o-4.5",
+        shared_state: dict[str, Any] | None = None,
         http_client: httpx.AsyncClient | None = None,
+        asr: Any | None = None,
+        vad_cfg: VADConfig | None = None,
     ) -> None:
         self.ws = ws
         self.server_base_url = server_base_url.rstrip("/")
         self.model_dir = model_dir
         self.model_id = model_id
+        self._shared = shared_state if shared_state is not None else {}
+        self._injected_client = http_client is not None
         self._owns_client = http_client is None
+        self._asr = asr
+        self._vad = None
+        if asr is not None:
+            vcfg = copy.deepcopy(vad_cfg) if vad_cfg is not None else VADConfig()
+            # Chromium AEC-processed Windows mic audio can sit around -45..-35 dBFS;
+            # keep a gentle floor + 650ms hangover so spoken CUA commands are never dropped.
+            vcfg.speech_dbfs = min(-46.0, float(getattr(vcfg, "speech_dbfs", -38.0)))
+            vcfg.silero_threshold = min(0.35, float(getattr(vcfg, "silero_threshold", 0.5)))
+            vcfg.hangover_ms = 650
+            vcfg.streaming_partial = False
+            self._vad = make_vad(vcfg)
+        self._last_dispatched_intent: tuple[str, float] = ("", 0.0)
         # `trust_env=False` ensures Windows Clash/V2Ray system proxies never hijack 127.0.0.1
         self._client = http_client or httpx.AsyncClient(
             timeout=httpx.Timeout(120.0, connect=8.0),
             trust_env=False,
         )
-        self._work_dir = Path(tempfile.mkdtemp(prefix="skydive_omni_bridge_"))
-        self._temp_dir = self._work_dir / "inputs"
-        self._output_dir = self._work_dir / "outputs"
-        self._temp_dir.mkdir(parents=True, exist_ok=True)
-        (self._output_dir / "tts_wav").mkdir(parents=True, exist_ok=True)
-        (self._output_dir / "tts_txt").mkdir(parents=True, exist_ok=True)
+        self._temp_dir = Path(tempfile.mkdtemp(prefix="skydive_omni_inputs_"))
+        saved_out = self._shared.get("output_dir")
+        if isinstance(saved_out, str) and saved_out and Path(saved_out).exists():
+            self._output_dir = Path(saved_out)
+        else:
+            self._output_dir = Path(tempfile.mkdtemp(prefix="skydive_omni_out_"))
+            self._shared["output_dir"] = str(self._output_dir)
+        self._owns_output_dir = shared_state is None
+        self._ensure_output_subdirs()
+
         self._seen_wavs: set[str] = set()
         self._chunk_cnt = 0
         self._initialized = False
         self._use_tts = True
+        self._ws_send_lock = asyncio.Lock()
+        self._last_vision_sent_at = 0.0
+        self._min_vision_interval_s = 2.5
+
+    def _ensure_output_subdirs(self) -> None:
+        (self._output_dir / "tts_wav").mkdir(parents=True, exist_ok=True)
+        (self._output_dir / "tts_txt").mkdir(parents=True, exist_ok=True)
+        (self._output_dir / "llm_debug").mkdir(parents=True, exist_ok=True)
+
+    def _reset_output_dir(self) -> None:
+        if self._output_dir.exists():
+            for item in list(self._output_dir.iterdir()):
+                try:
+                    if item.is_dir():
+                        shutil.rmtree(item, ignore_errors=True)
+                    else:
+                        item.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        self._ensure_output_subdirs()
 
     def _find_ref_audio(self) -> str | None:
-        for base in (self.model_dir / "assets", self.model_dir):
+        search_dirs: list[Path] = [
+            self.model_dir / "assets" / "ref_audio",
+            self.model_dir / "assets",
+            self.model_dir,
+        ]
+        if sys.platform == "win32":
+            local_app = Path(os.environ.get("LOCALAPPDATA") or (Path.home() / "AppData" / "Local"))
+            prog_files = Path(os.environ.get("PROGRAMFILES") or r"C:\Program Files")
+            for base in (local_app / "Comni", local_app / "Programs" / "Comni", prog_files / "Comni"):
+                search_dirs.append(base / "_internal" / "resources" / "apps" / "assets" / "ref_audio")
+                search_dirs.append(base / "resources" / "apps" / "assets" / "ref_audio")
+        for base in search_dirs:
             if not base.is_dir():
                 continue
+            sig = base / "ref_minicpm_signature.wav"
+            if sig.is_file():
+                return str(sig)
             for wav in sorted(base.glob("*.wav")):
                 return str(wav)
         return None
 
-    async def _omni_init(self, *, system_prompt: str, use_tts: bool) -> None:
+    async def _send_ws(self, payload: dict[str, Any]) -> None:
+        async with self._ws_send_lock:
+            await self.ws.send_json(payload)
+
+    async def _wait_server_healthy(self, max_wait_s: float = 45.0) -> None:
+        if self._injected_client:
+            return
+        health_url = f"{self.server_base_url}/health"
+        deadline = asyncio.get_running_loop().time() + max_wait_s
+        while asyncio.get_running_loop().time() < deadline:
+            code = await asyncio.to_thread(_get_health_stdlib, health_url, 2.0)
+            if code == 200:
+                # Give llama-server ~1.5s to finish warmup after HTTP socket binds (Comni workaround)
+                if not self._shared.get("initialized"):
+                    await asyncio.sleep(1.5)
+                return
+            await asyncio.sleep(0.8)
+        raise RuntimeError("等待 llama-omni-server /health 就绪超时，请检查显存占用或查看日志")
+
+    async def _post_control_json(self, path: str, body: dict[str, Any], *, timeout_s: float = 120.0) -> tuple[int, str]:
+        url = f"{self.server_base_url}{path}"
+        if self._injected_client:
+            resp = await self._client.post(url, json=body, timeout=timeout_s)
+            return int(resp.status_code), resp.text
+        return await asyncio.to_thread(_post_json_stdlib, url, body, timeout_s)
+
+    async def _omni_init_or_reset(
+        self,
+        *,
+        system_prompt: str,
+        use_tts: bool,
+        listen_prob_scale: float | None = None,
+        force_listen_count: int | None = None,
+    ) -> None:
         self._use_tts = use_tts
         self._chunk_cnt = 0
         self._seen_wavs.clear()
+        self._reset_output_dir()
+
+        await self._wait_server_healthy()
 
         tts_bin_dir = self.model_dir / "tts"
-        prompt_head = (system_prompt or "Streaming Duplex Conversation! You are a helpful assistant.").strip()
-        req_body: dict[str, Any] = {
-            "media_type": 2,
-            "use_tts": bool(use_tts and tts_bin_dir.is_dir()),
-            "duplex_mode": True,
-            "model_dir": str(self.model_dir),
-            "tts_bin_dir": str(tts_bin_dir),
-            "tts_gpu_layers": 100,
-            "token2wav_device": "gpu:0",
-            "output_dir": str(self._output_dir),
-            "voice_clone_prompt": f"<|im_start|>system\n{prompt_head}\n<|audio_start|>",
-            "assistant_prompt": "<|audio_end|><|im_end|>\n",
-        }
-        if ref_wav := self._find_ref_audio():
-            req_body["voice_audio"] = ref_wav
+        prompt_head = (system_prompt or "").strip()
+        if not prompt_head:
+            prompt_head = "Streaming Duplex Conversation! You are a helpful assistant."
+        elif "Streaming Duplex Conversation" not in prompt_head:
+            prompt_head = f"Streaming Duplex Conversation! {prompt_head}"
+        voice_clone_prompt = f"<|im_start|>system\n{prompt_head}\n<|audio_start|>"
+        assistant_prompt = "<|audio_end|><|im_end|>\n"
+        ref_wav = self._find_ref_audio()
 
-        resp = await self._client.post(f"{self.server_base_url}/v1/stream/omni_init", json=req_body, timeout=120.0)
-        if resp.status_code != 200:
-            raise RuntimeError(f"llama-omni-server omni_init 失败 (HTTP {resp.status_code}): {resp.text[:240]}")
+        env_scale = os.environ.get("SKYDIVE_OMNI_LISTEN_SCALE")
+        eff_listen_scale = float(
+            listen_prob_scale
+            if listen_prob_scale is not None
+            else (float(env_scale) if env_scale else _DEFAULT_LISTEN_PROB_SCALE)
+        )
+        eff_force_listen = int(
+            force_listen_count if force_listen_count is not None else _DEFAULT_FORCE_LISTEN_COUNT
+        )
+
+        already_inited = bool(self._shared.get("initialized"))
+        if not already_inited:
+            req_body: dict[str, Any] = {
+                "media_type": 2,
+                "use_tts": bool(use_tts and tts_bin_dir.is_dir()),
+                "duplex_mode": True,
+                "model_dir": str(self.model_dir),
+                "tts_bin_dir": str(tts_bin_dir),
+                "tts_gpu_layers": 100,
+                "token2wav_device": "gpu:0",
+                "output_dir": str(self._output_dir),
+                "voice_clone_prompt": voice_clone_prompt,
+                "assistant_prompt": assistant_prompt,
+            }
+            if ref_wav:
+                req_body["voice_audio"] = ref_wav
+
+            last_code = 0
+            last_text = ""
+            for attempt in range(3):
+                try:
+                    last_code, last_text = await self._post_control_json(
+                        "/v1/stream/omni_init", req_body, timeout_s=150.0
+                    )
+                    if last_code == 200:
+                        self._shared["initialized"] = True
+                        break
+                except Exception as exc:
+                    last_code = 599
+                    last_text = str(exc)
+                if attempt < 2:
+                    await asyncio.sleep(2.0)
+
+            if not self._shared.get("initialized"):
+                raise RuntimeError(f"llama-omni-server omni_init 失败 (HTTP {last_code}): {last_text[:240]}")
+
+            # Per Comni cpp_backend.py: `omni_init` uses default sampling; push `listen_prob_scale`
+            # via `update_session_config` right after init so the model doesn't cut user speech too early.
+            if not self._injected_client:
+                upd_init: dict[str, Any] = {
+                    "media_type": 2,
+                    "duplex_mode": True,
+                    "voice_clone_prompt": voice_clone_prompt,
+                    "assistant_prompt": assistant_prompt,
+                    "listen_prob_scale": eff_listen_scale,
+                    "force_listen_count": eff_force_listen,
+                }
+                if ref_wav:
+                    upd_init["voice_audio"] = ref_wav
+                try:
+                    await self._post_control_json("/v1/stream/update_session_config", upd_init, timeout_s=90.0)
+                except Exception:
+                    pass
+        else:
+            # Lightweight session reset: break + update_session_config (NEVER re-call omni_init on same process!)
+            await self._send_break("session_reset")
+            await asyncio.sleep(0.1)
+            upd_body: dict[str, Any] = {
+                "media_type": 2,
+                "duplex_mode": True,
+                "voice_clone_prompt": voice_clone_prompt,
+                "assistant_prompt": assistant_prompt,
+                "listen_prob_scale": eff_listen_scale,
+                "force_listen_count": eff_force_listen,
+            }
+            if ref_wav:
+                upd_body["voice_audio"] = ref_wav
+            code, text = await self._post_control_json("/v1/stream/update_session_config", upd_body, timeout_s=90.0)
+            if code != 200:
+                raise RuntimeError(f"llama-omni-server 会话重置失败 (HTTP {code}): {text[:240]}")
+
         self._initialized = True
+
+    def _find_tts_wav_dirs(self) -> list[Path]:
+        """Find all candidate `tts_wav` dirs (`round_NNN/tts_wav` and direct `tts_wav`)."""
+        dirs: list[Path] = []
+        if self._output_dir.is_dir():
+            rounds = sorted(
+                [p for p in self._output_dir.iterdir() if p.is_dir() and p.name.startswith("round_")],
+                key=lambda p: p.name,
+            )
+            for r in rounds:
+                tw = r / "tts_wav"
+                if tw.is_dir():
+                    dirs.append(tw)
+            direct = self._output_dir / "tts_wav"
+            if direct.is_dir():
+                dirs.append(direct)
+        return dirs
 
     def _collect_new_wav_chunks(self) -> list[str]:
         """Collect newly synthesized 24kHz TTS WAV files written by `llama-omni-server`."""
-        tts_dir = self._output_dir / "tts_wav"
-        if not tts_dir.is_dir():
-            return []
         b64_list: list[str] = []
-        for wav in sorted(tts_dir.glob("*.wav"), key=lambda p: p.stat().st_mtime if p.exists() else 0):
-            key = wav.name
-            if key in self._seen_wavs:
-                continue
-            if wav.stat().st_size < 100:
-                continue
-            b64 = read_wav_as_pcm16_24k_b64(wav)
-            if b64:
-                self._seen_wavs.add(key)
-                b64_list.append(b64)
+        for tts_dir in self._find_tts_wav_dirs():
+            wavs = sorted(
+                tts_dir.glob("*.wav"),
+                key=lambda p: (
+                    int(m.group(1)) if (m := _WAV_IDX_RE.search(p.name)) else 999999,
+                    p.name,
+                ),
+            )
+            for wav in wavs:
+                key = str(wav.relative_to(self._output_dir))
+                if key in self._seen_wavs:
+                    continue
+                try:
+                    if wav.stat().st_size < 100:
+                        continue
+                except OSError:
+                    continue
+                b64 = read_wav_as_pcm16_24k_b64(wav)
+                if b64:
+                    self._seen_wavs.add(key)
+                    b64_list.append(b64)
         return b64_list
 
     async def _step_chunk(self, pcm16_1s: bytes, frame_jpeg: bytes | None) -> list[dict[str, Any]]:
@@ -210,24 +499,29 @@ class LocalOmniDuplexBridge:
         wav_path = write_pcm16_wav(self._temp_dir / f"duplex_{cnt}.wav", pcm16_1s, _AUDIO_IN_SR)
         img_path_str = ""
         img_path: Path | None = None
-        if frame_jpeg:
+        now_t = asyncio.get_running_loop().time()
+        if frame_jpeg and (now_t - self._last_vision_sent_at >= self._min_vision_interval_s):
             try:
-                img_path = self._temp_dir / f"duplex_{cnt}.png"
+                img_path = self._temp_dir / f"duplex_{cnt}.jpg"
                 with Image.open(io.BytesIO(frame_jpeg)) as im:
-                    im.convert("RGB").save(img_path, format="PNG")
+                    rgb = im.convert("RGB")
+                    # Match MiniCPM-o native 448px vision encoder input so max_slice_nums=0 encodes in 1 chunk (~160ms)
+                    rgb.thumbnail((448, 448), Image.Resampling.BILINEAR)
+                    rgb.save(img_path, format="JPEG", quality=80)
                 img_path_str = str(img_path)
+                self._last_vision_sent_at = now_t
             except Exception:
                 img_path = None
                 img_path_str = ""
 
         try:
-            prefill_body = {
+            prefill_body: dict[str, Any] = {
                 "audio_path_prefix": str(wav_path),
                 "img_path_prefix": img_path_str,
                 "cnt": cnt,
-                "max_slice_nums": 1,
+                "max_slice_nums": 0,
             }
-            p_resp = await self._client.post(f"{self.server_base_url}/v1/stream/prefill", json=prefill_body, timeout=30.0)
+            p_resp = await self._client.post(f"{self.server_base_url}/v1/stream/prefill", json=prefill_body, timeout=45.0)
             if p_resp.status_code != 200:
                 raise RuntimeError(f"prefill 失败 (HTTP {p_resp.status_code}): {p_resp.text[:200]}")
 
@@ -292,8 +586,87 @@ class LocalOmniDuplexBridge:
         await self.ws.accept()
         pcm_buf = bytearray()
         latest_frame_jpeg: bytes | None = None
+        chunk_ready = asyncio.Event()
+        stop_event = asyncio.Event()
+
+        async def _inference_worker() -> None:
+            nonlocal latest_frame_jpeg
+            try:
+                while not stop_event.is_set():
+                    await chunk_ready.wait()
+                    chunk_ready.clear()
+                    while self._initialized and len(pcm_buf) >= _CHUNK_BYTES_1S and not stop_event.is_set():
+                        # Drop stale audio if backlog exceeds 2s so full-duplex stays real-time
+                        if len(pcm_buf) > _CHUNK_BYTES_1S * 2:
+                            excess = len(pcm_buf) - _CHUNK_BYTES_1S
+                            del pcm_buf[:excess]
+                        chunk = bytes(pcm_buf[:_CHUNK_BYTES_1S])
+                        del pcm_buf[:_CHUNK_BYTES_1S]
+                        frame_in = latest_frame_jpeg
+                        latest_frame_jpeg = None
+                        events = await self._step_chunk(chunk, frame_in)
+                        for ev in events:
+                            await self._send_ws(ev)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if not stop_event.is_set():
+                    try:
+                        await self._send_ws({"type": "error", "message": str(exc)[:240]})
+                    except Exception:
+                        pass
+                    stop_event.set()
+
+        async def _wav_poller() -> None:
+            """Stream newly synthesized 24kHz TTS WAV chunks to Electron as soon as C++ writes them."""
+            try:
+                while not stop_event.is_set():
+                    await asyncio.sleep(0.15)
+                    if not (self._initialized and self._use_tts):
+                        continue
+                    new_auds = self._collect_new_wav_chunks()
+                    for aud_b64 in new_auds:
+                        await self._send_ws(
+                            {
+                                "type": "response.output.delta",
+                                "kind": "speak",
+                                "text": "",
+                                "audio": aud_b64,
+                                "end_of_turn": False,
+                            }
+                        )
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                return
+
+        async def _handle_side_asr_utterance(pcm_utt: bytes) -> None:
+            if self._asr is None or stop_event.is_set():
+                return
+            try:
+                asr_ev = await self._asr.transcribe(pcm_utt, _AUDIO_IN_SR)
+                text = (getattr(asr_ev, "text", "") or "").strip()
+                if not text:
+                    return
+                print(f"[LocalOmni:ASR] Heard: {text!r}", flush=True)
+                await self._send_ws({"type": "user_transcript", "text": text})
+                tc = classify_voice_cua_intent(text)
+                if tc is not None:
+                    now_s = time.monotonic()
+                    prev_text, prev_ts = self._last_dispatched_intent
+                    if text == prev_text and (now_s - prev_ts) < 2.5:
+                        return
+                    self._last_dispatched_intent = (text, now_s)
+                    print(f"[LocalOmni:CUA] Voice intent -> {tc['name']}({tc['arguments']})", flush=True)
+                    await self._send_ws({"type": "tool_call", **tc})
+            except Exception as exc:
+                print(f"[LocalOmni:ASR] side-channel warning: {exc}", flush=True)
+
+        asr_tasks: set[asyncio.Task[Any]] = set()
+        worker_task = asyncio.create_task(_inference_worker())
+        wav_task = asyncio.create_task(_wav_poller())
         try:
-            while True:
+            while not stop_event.is_set():
                 raw = await self.ws.receive_text()
                 try:
                     msg = json.loads(raw)
@@ -307,9 +680,16 @@ class LocalOmniDuplexBridge:
                     payload = msg.get("payload") if isinstance(msg.get("payload"), dict) else {}
                     sys_prompt = str(payload.get("system_prompt") or "")
                     use_tts = bool(payload.get("use_tts", True))
+                    l_scale = payload.get("listen_prob_scale")
+                    f_listen = payload.get("force_listen_count")
                     try:
-                        await self._omni_init(system_prompt=sys_prompt, use_tts=use_tts)
-                        await self.ws.send_json(
+                        await self._omni_init_or_reset(
+                            system_prompt=sys_prompt,
+                            use_tts=use_tts,
+                            listen_prob_scale=float(l_scale) if l_scale is not None else None,
+                            force_listen_count=int(f_listen) if f_listen is not None else None,
+                        )
+                        await self._send_ws(
                             {
                                 "type": "session.created",
                                 "mode": "full_duplex",
@@ -317,8 +697,10 @@ class LocalOmniDuplexBridge:
                                 "sampleRateOut": _AUDIO_OUT_SR,
                             }
                         )
+                        if len(pcm_buf) >= _CHUNK_BYTES_1S:
+                            chunk_ready.set()
                     except Exception as exc:
-                        await self.ws.send_json({"type": "error", "message": str(exc)[:240]})
+                        await self._send_ws({"type": "error", "message": str(exc)[:240]})
                         return
                     continue
 
@@ -333,33 +715,42 @@ class LocalOmniDuplexBridge:
 
                 if mtype == "response.cancel":
                     pcm_buf.clear()
+                    if self._vad is not None:
+                        self._vad.reset()
                     await self._send_break("barge_in")
                     continue
 
                 if mtype == "input_audio_buffer.append":
-                    if not self._initialized:
-                        continue
                     aud_b64 = msg.get("audio")
                     if isinstance(aud_b64, str) and aud_b64:
                         try:
-                            pcm_buf.extend(base64.b64decode(aud_b64))
+                            raw_pcm = base64.b64decode(aud_b64)
+                            pcm_buf.extend(raw_pcm)
+                            if len(pcm_buf) > _MAX_BUFFERED_BYTES:
+                                del pcm_buf[: len(pcm_buf) - _MAX_BUFFERED_BYTES]
+                            # Parallel zero-GPU side-channel VAD + SenseVoice CUA intent router
+                            if self._initialized and self._vad is not None and raw_pcm:
+                                for vev in self._vad.feed(raw_pcm):
+                                    if vev.kind == "speech_end" and vev.pcm:
+                                        t = asyncio.create_task(_handle_side_asr_utterance(vev.pcm))
+                                        asr_tasks.add(t)
+                                        t.add_done_callback(asr_tasks.discard)
                         except Exception:
                             continue
-                    while len(pcm_buf) >= _CHUNK_BYTES_1S:
-                        chunk = bytes(pcm_buf[:_CHUNK_BYTES_1S])
-                        del pcm_buf[:_CHUNK_BYTES_1S]
-                        frame_in = latest_frame_jpeg
-                        latest_frame_jpeg = None
-                        try:
-                            events = await self._step_chunk(chunk, frame_in)
-                            for ev in events:
-                                await self.ws.send_json(ev)
-                        except Exception as exc:
-                            await self.ws.send_json({"type": "error", "message": str(exc)[:240]})
-                            return
+                    if self._initialized and len(pcm_buf) >= _CHUNK_BYTES_1S:
+                        chunk_ready.set()
         except WebSocketDisconnect:
             await self._send_break("ws_disconnect")
         finally:
+            stop_event.set()
+            chunk_ready.set()
+            worker_task.cancel()
+            wav_task.cancel()
+            for t in list(asr_tasks):
+                t.cancel()
+            await asyncio.gather(worker_task, wav_task, *asr_tasks, return_exceptions=True)
             if self._owns_client:
                 await self._client.aclose()
-            shutil.rmtree(self._work_dir, ignore_errors=True)
+            shutil.rmtree(self._temp_dir, ignore_errors=True)
+            if self._owns_output_dir:
+                shutil.rmtree(self._output_dir, ignore_errors=True)

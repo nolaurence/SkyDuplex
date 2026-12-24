@@ -49,6 +49,18 @@ import { SidecarClient } from "../sidecar/client";
 
 type SettingsTab = "general" | "antigravity" | "realtime" | "local_models";
 
+const RUNTIME_MIRROR_PRESETS: Array<{ id: string; label: string }> = [
+  { id: "auto", label: "自动国内加速镜像（推荐 · 失败自动回退）" },
+  { id: "https://cdn.gh-proxy.com/", label: "cdn.gh-proxy.com（国内高速）" },
+  { id: "https://cdn.gh-proxy.org/", label: "cdn.gh-proxy.org" },
+  { id: "https://hk.gh-proxy.org/", label: "hk.gh-proxy.org（香港节点）" },
+  { id: "https://edgeone.gh-proxy.org/", label: "edgeone.gh-proxy.org" },
+  { id: "direct", label: "GitHub 官方直连" },
+  { id: "custom", label: "自定义镜像前缀..." },
+];
+
+const KNOWN_MIRROR_IDS = new Set(RUNTIME_MIRROR_PRESETS.filter((p) => p.id !== "custom").map((p) => p.id));
+
 function formatBytes(bytes: number): string {
   if (!bytes || bytes <= 0) return "0 B";
   const units = ["B", "KB", "MB", "GB"];
@@ -71,6 +83,8 @@ export function SettingsWindow({ isDark }: { isDark: boolean }) {
   const [modelsDirInput, setModelsDirInput] = useState("");
   const [customRepos, setCustomRepos] = useState<Record<string, string>>({});
   const [runtimeBackend, setRuntimeBackend] = useState<"cuda" | "vulkan">("cuda");
+  const [runtimeMirrorChoice, setRuntimeMirrorChoice] = useState<string>("auto");
+  const [customMirrorInput, setCustomMirrorInput] = useState<string>("");
   const [modelsLoading, setModelsLoading] = useState(false);
   const [modelsError, setModelsError] = useState<string | null>(null);
   const [modelNotice, setModelNotice] = useState<string | null>(null);
@@ -90,6 +104,39 @@ export function SettingsWindow({ isDark }: { isDark: boolean }) {
     }
   };
 
+  const syncMirrorUiState = (mirrorRaw?: string) => {
+    const val = (mirrorRaw || "auto").trim() || "auto";
+    if (KNOWN_MIRROR_IDS.has(val)) {
+      setRuntimeMirrorChoice(val);
+    } else {
+      setRuntimeMirrorChoice("custom");
+      setCustomMirrorInput(val);
+    }
+  };
+
+  const getEffectiveRuntimeMirror = (): string => {
+    if (runtimeMirrorChoice === "custom") {
+      return customMirrorInput.trim() || "auto";
+    }
+    return runtimeMirrorChoice || "auto";
+  };
+
+  const applyRuntimeMirror = async (mirrorValue: string) => {
+    const clean = mirrorValue.trim() || "auto";
+    setSettings((p) => ({ ...p, runtimeMirror: clean }));
+    if (window.skydiveBridge) {
+      await window.skydiveBridge.saveSettings({ runtimeMirror: clean });
+    }
+    try {
+      const res = await clientRef.current.setRuntimeMirror(clean);
+      if (res.ok && res.runtime) {
+        setLocalModels((prev) => (prev ? { ...prev, runtime: res.runtime } : prev));
+      }
+    } catch {
+      // sidecar may be reconnecting
+    }
+  };
+
   const refreshLocalModels = async () => {
     setModelsLoading(true);
     setModelsError(null);
@@ -97,6 +144,9 @@ export function SettingsWindow({ isDark }: { isDark: boolean }) {
       const data = await clientRef.current.getLocalModels();
       setLocalModels(data);
       setModelsDirInput(data.modelsRoot);
+      if (data.runtime?.githubMirror) {
+        syncMirrorUiState(data.runtime.githubMirror);
+      }
     } catch (err) {
       setLocalModels(null);
       setModelsError(
@@ -171,6 +221,9 @@ export function SettingsWindow({ isDark }: { isDark: boolean }) {
                 status: msg.status === "not_installed" ? "idle" : msg.status,
                 target: msg.target ?? prev.runtime.target,
                 downloading: isDownloading,
+                githubMirror: msg.githubMirror ?? prev.runtime.githubMirror,
+                activeMirror: msg.activeMirror ?? prev.runtime.activeMirror,
+                speedBps: typeof msg.speedBps === "number" ? msg.speedBps : prev.runtime.speedBps,
                 progress: msg.progress,
                 downloadedBytes: msg.downloadedBytes,
                 totalBytes: msg.totalBytes,
@@ -217,6 +270,7 @@ export function SettingsWindow({ isDark }: { isDark: boolean }) {
     if (window.skydiveBridge) {
       void window.skydiveBridge.getSettings().then((loaded) => {
         setSettings(loaded);
+        syncMirrorUiState(loaded.runtimeMirror);
         client.setBaseUrl(loaded.sidecarUrl);
         void refreshAntigravity(false);
         void refreshLocalModels();
@@ -778,6 +832,57 @@ export function SettingsWindow({ isDark }: { isDark: boolean }) {
                   />
                   <div style={{ display: "flex", flexDirection: "column", gap: 10, marginTop: 4 }}>
                     <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
+                      <Caption1 style={{ color: tokens.colorNeutralForeground2 }}>下载加速源：</Caption1>
+                      <Dropdown
+                        style={{ minWidth: 270 }}
+                        disabled={isRtDownloading}
+                        value={
+                          RUNTIME_MIRROR_PRESETS.find((p) => p.id === runtimeMirrorChoice)?.label ||
+                          "自动国内加速镜像（推荐 · 失败自动回退）"
+                        }
+                        selectedOptions={[runtimeMirrorChoice]}
+                        onOptionSelect={(_e, d) => {
+                          const nextVal = String(d.optionValue || "auto");
+                          setRuntimeMirrorChoice(nextVal);
+                          if (nextVal !== "custom") {
+                            void applyRuntimeMirror(nextVal);
+                          }
+                        }}
+                      >
+                        {RUNTIME_MIRROR_PRESETS.map((p) => (
+                          <Option key={p.id} value={p.id}>
+                            {p.label}
+                          </Option>
+                        ))}
+                      </Dropdown>
+
+                      {runtimeMirrorChoice === "custom" && (
+                        <>
+                          <Input
+                            style={{ minWidth: 220, flex: 1 }}
+                            disabled={isRtDownloading}
+                            value={customMirrorInput}
+                            onChange={(_e, d) => setCustomMirrorInput(d.value)}
+                            placeholder="输入自定义镜像前缀，如 https://cdn.gh-proxy.com/"
+                          />
+                          <Button
+                            appearance="secondary"
+                            disabled={isRtDownloading || !customMirrorInput.trim()}
+                            onClick={() => void applyRuntimeMirror(customMirrorInput.trim())}
+                          >
+                            应用镜像
+                          </Button>
+                        </>
+                      )}
+
+                      {isRtDownloading && rt?.activeMirror && (
+                        <Badge appearance="outline" color="informative">
+                          当前节点：{rt.activeMirror}
+                        </Badge>
+                      )}
+                    </div>
+
+                    <div style={{ display: "flex", gap: 8, alignItems: "center", flexWrap: "wrap" }}>
                       {isRtDownloading ? (
                         <Button
                           appearance="secondary"
@@ -793,7 +898,11 @@ export function SettingsWindow({ isDark }: { isDark: boolean }) {
                             icon={<CloudArrowDownRegular />}
                             onClick={async () => {
                               setModelsError(null);
-                              await clientRef.current.downloadLocalRuntime("cuda", "llama_omni");
+                              await clientRef.current.downloadLocalRuntime(
+                                "cuda",
+                                "llama_omni",
+                                getEffectiveRuntimeMirror()
+                              );
                               void refreshLocalModels();
                             }}
                           >
@@ -815,7 +924,11 @@ export function SettingsWindow({ isDark }: { isDark: boolean }) {
                             icon={<CloudArrowDownRegular />}
                             onClick={async () => {
                               setModelsError(null);
-                              await clientRef.current.downloadLocalRuntime(runtimeBackend, "llama_cpp");
+                              await clientRef.current.downloadLocalRuntime(
+                                runtimeBackend,
+                                "llama_cpp",
+                                getEffectiveRuntimeMirror()
+                              );
                               void refreshLocalModels();
                             }}
                           >
