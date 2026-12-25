@@ -94,6 +94,7 @@ class UIElementNode:
     cy: float
     width: float = 0.0
     height: float = 0.0
+    focused: bool = False
 
 
 @dataclass
@@ -196,10 +197,11 @@ def format_ui_elements_summary(
         if dedup_key in seen:
             continue
         seen.add(dedup_key)
+        focus_tag = " [focused]" if node.focused else ""
         if label:
-            lines.append(f'- {node.role} "{label}" @({px},{py})')
+            lines.append(f'- {node.role} "{label}" @({px},{py}){focus_tag}')
         else:
-            lines.append(f"- {node.role} @({px},{py})")
+            lines.append(f"- {node.role} @({px},{py}){focus_tag}")
 
     if not lines:
         return ""
@@ -342,6 +344,7 @@ def _capture_macos_ui_elements(
                                     break
                         # Keep unnamed inputs/sliders/checkboxes, skip empty generic buttons with huge frames
                         if label or mapped_role in ("textfield", "combobox", "checkbox", "switch", "slider"):
+                            is_focused = bool(_ax_attr(AS, node, "AXFocused"))
                             elements.append(
                                 UIElementNode(
                                     role=mapped_role,
@@ -350,6 +353,7 @@ def _capture_macos_ui_elements(
                                     cy=cy,
                                     width=rw,
                                     height=rh,
+                                    focused=is_focused,
                                 )
                             )
 
@@ -418,6 +422,12 @@ def _capture_windows_ui_elements(
                 )
             win_title = _clean_label(getattr(root, "Name", ""), 48)
             app_name = _clean_label(getattr(root, "ClassName", ""), 32) or win_title
+            # Skip SkyDuplex's own floating bar so the VLM never grounds on our overlay controls
+            if win_title.lower() in ("skyduplex", "miniskydive"):
+                return UIElementsSnapshot(
+                    display_bounds=bounds,
+                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
+                )
 
             queue: collections.deque[tuple[Any, int]] = collections.deque([(root, 0)])
             visited = 0
@@ -450,6 +460,7 @@ def _capture_windows_ui_elements(
                             if ok_vis:
                                 label = _clean_label(getattr(ctrl, "Name", ""))
                                 if label or mapped_role in ("textfield", "combobox", "checkbox", "slider"):
+                                    is_focused = bool(getattr(ctrl, "HasKeyboardFocus", False))
                                     elements.append(
                                         UIElementNode(
                                             role=mapped_role,
@@ -458,6 +469,7 @@ def _capture_windows_ui_elements(
                                             cy=cy,
                                             width=rw,
                                             height=rh,
+                                            focused=is_focused,
                                         )
                                     )
                     except Exception:

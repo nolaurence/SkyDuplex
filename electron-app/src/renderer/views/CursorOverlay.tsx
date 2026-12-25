@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from "react";
 import type { CursorTargetMessage } from "../../shared/protocol";
-import { MSStatusOrb } from "../components/MSComponents";
 
 interface RippleItem {
   id: number;
@@ -8,24 +7,38 @@ interface RippleItem {
   y: number;
 }
 
+/**
+ * Map normalized full-screen coordinates (0..1) into overlay-local CSS pixels.
+ * Uses `window.screen.width/height` (full primary display bounds) instead of `window.innerWidth/Height`
+ * so even if Windows DWM clamps the overlay height to `workArea` (excluding taskbar), the virtual
+ * pointer and click ripple stay pixel-aligned with the real OS cursor.
+ */
+function mapNormalizedToOverlayPx(nx: number, ny: number): { x: number; y: number } {
+  const fullW = window.screen?.width > 0 ? window.screen.width : window.innerWidth;
+  const fullH = window.screen?.height > 0 ? window.screen.height : window.innerHeight;
+  const originX = Number.isFinite(window.screenX) ? window.screenX : 0;
+  const originY = Number.isFinite(window.screenY) ? window.screenY : 0;
+  return {
+    x: nx * fullW - originX,
+    y: ny * fullH - originY,
+  };
+}
+
 export function CursorOverlay({ isDark }: { isDark: boolean }) {
   const [cursor, setCursor] = useState<CursorTargetMessage | null>(null);
   const [visible, setVisible] = useState(false);
   const [ripples, setRipples] = useState<RippleItem[]>([]);
-  const [caption, setCaption] = useState<{ text: string; role: string } | null>(null);
 
   useEffect(() => {
     let hideCursorTimer: number | null = null;
-    let hideCaptionTimer: number | null = null;
 
     const unsubCursor = window.skydiveBridge?.onCursorTarget((target) => {
       setCursor(target);
       setVisible(true);
       if (target.action === "click" || target.action === "scroll") {
         const id = Date.now() + Math.random();
-        const rx = target.nx * window.innerWidth;
-        const ry = target.ny * window.innerHeight;
-        setRipples((prev) => [...prev.slice(-4), { id, x: rx, y: ry }]);
+        const pt = mapNormalizedToOverlayPx(target.nx, target.ny);
+        setRipples((prev) => [...prev.slice(-4), { id, x: pt.x, y: pt.y }]);
         window.setTimeout(() => {
           setRipples((prev) => prev.filter((r) => r.id !== id));
         }, 700);
@@ -34,22 +47,15 @@ export function CursorOverlay({ isDark }: { isDark: boolean }) {
       hideCursorTimer = window.setTimeout(() => setVisible(false), 3500);
     });
 
-    const unsubCaption = window.skydiveBridge?.onCaption((payload) => {
-      setCaption(payload);
-      if (hideCaptionTimer !== null) window.clearTimeout(hideCaptionTimer);
-      hideCaptionTimer = window.setTimeout(() => setCaption(null), 5000);
-    });
-
     return () => {
       unsubCursor?.();
-      unsubCaption?.();
       if (hideCursorTimer !== null) window.clearTimeout(hideCursorTimer);
-      if (hideCaptionTimer !== null) window.clearTimeout(hideCaptionTimer);
     };
   }, []);
 
-  const cx = cursor ? cursor.nx * window.innerWidth : -100;
-  const cy = cursor ? cursor.ny * window.innerHeight : -100;
+  const mapped = cursor ? mapNormalizedToOverlayPx(cursor.nx, cursor.ny) : { x: -100, y: -100 };
+  const cx = mapped.x;
+  const cy = mapped.y;
   const isClick = cursor?.action === "click" || cursor?.action === "scroll";
 
   return (
@@ -79,7 +85,8 @@ export function CursorOverlay({ isDark }: { isDark: boolean }) {
             position: "absolute",
             left: 0,
             top: 0,
-            transform: `translate3d(${cx}px, ${cy}px, 0)`,
+            // Align SVG pointer arrow tip (M4 3) directly onto exact click coordinate (cx, cy)
+            transform: `translate3d(${cx - 4}px, ${cy - 3}px, 0)`,
             transition: "transform 160ms cubic-bezier(0.22, 1, 0.36, 1)",
             display: "flex",
             alignItems: "flex-start",
@@ -127,36 +134,6 @@ export function CursorOverlay({ isDark }: { isDark: boolean }) {
               </span>
             )}
           </div>
-        </div>
-      )}
-
-      {/* 底部实时字幕气泡（复刻 MiniSkydive SkydiveCaptions + StatusOrb） */}
-      {caption && (
-        <div
-          style={{
-            position: "absolute",
-            left: "50%",
-            bottom: 124,
-            transform: "translateX(-50%)",
-            maxWidth: 620,
-            padding: "8px 15px",
-            borderRadius: 999,
-            backdropFilter: "blur(22px)",
-            WebkitBackdropFilter: "blur(22px)",
-            background: isDark ? "rgba(20, 24, 33, 0.88)" : "rgba(252, 254, 255, 0.92)",
-            border: isDark ? "1px solid rgba(255,255,255,0.14)" : "1px solid rgba(217,227,241,0.95)",
-            display: "flex",
-            alignItems: "center",
-            gap: 9,
-          }}
-        >
-          <MSStatusOrb size={18} done={caption.role === "status"} />
-          <span style={{ fontSize: 13, color: isDark ? "#F8FAFC" : "#1F3249", lineHeight: 1.4 }}>
-            <strong style={{ color: isDark ? "#94F2FF" : "#4F46E5" }}>
-              {caption.role === "user" ? "你：" : caption.role === "assistant" ? "AI：" : ""}
-            </strong>
-            {caption.text}
-          </span>
         </div>
       )}
     </div>

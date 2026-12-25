@@ -106,12 +106,35 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
   const [inputFocused, setInputFocused] = useState(false);
   const [voiceActive, setVoiceActive] = useState(false);
   const [voiceNote, setVoiceNote] = useState("");
+  const [transientCaption, setTransientCaption] = useState<{ text: string; done: boolean } | null>(null);
   const [micLevel, setMicLevel] = useState(0);
 
   const sidecarRef = useRef<SidecarClient | null>(null);
   const realtimeRef = useRef<RealtimeVoiceManager | null>(null);
   const settingsRef = useRef<AppSettings>(DEFAULT_APP_SETTINGS);
   const activeTaskIdRef = useRef<string | null>(null);
+  const captionTimerRef = useRef<number | null>(null);
+
+  const showTransientCaption = (text: string, done = false, durationMs = 5000) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    setTransientCaption({ text: trimmed, done });
+    if (captionTimerRef.current !== null) {
+      window.clearTimeout(captionTimerRef.current);
+    }
+    captionTimerRef.current = window.setTimeout(() => {
+      setTransientCaption(null);
+      captionTimerRef.current = null;
+    }, durationMs);
+  };
+
+  const clearTransientCaption = () => {
+    if (captionTimerRef.current !== null) {
+      window.clearTimeout(captionTimerRef.current);
+      captionTimerRef.current = null;
+    }
+    setTransientCaption(null);
+  };
 
   useEffect(() => {
     activeTaskIdRef.current = activeTaskId;
@@ -139,14 +162,15 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
 
     const rtManager = new RealtimeVoiceManager(DEFAULT_APP_SETTINGS, {
       onDispatchIntent: (intent, mode) => {
+        window.skydiveBridge?.blurFloatingBar();
         const tid = client.sendUserIntent(intent, mode);
         setActiveTaskId(tid);
-        window.skydiveBridge?.broadcastCaption({ role: "user", text: intent });
+        showTransientCaption(`你：${intent}`);
         return tid;
       },
       onSteerTask: (taskId, feedback) => {
         client.sendSteer(taskId || activeTaskIdRef.current || "", feedback);
-        window.skydiveBridge?.broadcastCaption({ role: "user", text: `纠偏：${feedback}` });
+        showTransientCaption(`纠偏：${feedback}`);
       },
       onAbortTask: (reason) => {
         client.sendAbort(reason, activeTaskIdRef.current || undefined);
@@ -156,18 +180,28 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
         void window.skydiveBridge?.submitConfirmDecision(confirmId, approved);
       },
       onTranscript: (role, text) => {
-        window.skydiveBridge?.broadcastCaption({ role, text });
         if (text.trim()) {
-          setVoiceNote(role === "assistant" ? `AI：${text.trim()}` : `你：${text.trim()}`);
+          showTransientCaption(role === "assistant" ? `AI：${text.trim()}` : `你：${text.trim()}`);
         }
       },
       onMicLevel: (lvl) => setMicLevel(lvl),
       onConnectionState: (st, detail) => {
         setVoiceActive(st === "connected" || st === "connecting");
-        setVoiceNote(detail || "");
-        if (st === "error" && detail) {
-          setSummary(detail);
-          setEngineState("error");
+        if (st === "connecting") {
+          setVoiceNote(detail || "");
+        } else if (st === "connected") {
+          setVoiceNote("");
+          if (detail) showTransientCaption(detail, true, 4000);
+        } else if (st === "disconnected") {
+          setVoiceNote("");
+          clearTransientCaption();
+        } else if (st === "error") {
+          setVoiceNote("");
+          clearTransientCaption();
+          if (detail) {
+            setSummary(detail);
+            setEngineState("error");
+          }
         }
         if (st === "connected") {
           setEngineState((prev) => (prev === "idle" || prev === "error" ? "listening" : prev));
@@ -200,6 +234,9 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
         setSummary(msg.summary);
         setActiveApp(msg.activeApp || null);
         if (msg.taskId !== undefined) setActiveTaskId(msg.taskId || null);
+        if (msg.state === "acting") {
+          window.skydiveBridge?.blurFloatingBar();
+        }
         rtManager.notifySidecarStatus(msg);
       } else if (msg.type === "cursor_target") {
         if (settingsRef.current.virtualCursor) {
@@ -213,7 +250,9 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
         if (kind === "completed" || kind === "aborted" || kind === "failed") {
           setActiveTaskId(null);
         }
-        window.skydiveBridge?.broadcastCaption({ role: "status", text: msg.message });
+        if (msg.message?.trim()) {
+          showTransientCaption(msg.message, kind === "completed");
+        }
         rtManager.notifyTaskEvent(msg);
       } else if (msg.type === "screen_frame") {
         rtManager.forwardScreenFrame(msg);
@@ -269,6 +308,10 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
     }
 
     return () => {
+      if (captionTimerRef.current !== null) {
+        window.clearTimeout(captionTimerRef.current);
+        captionTimerRef.current = null;
+      }
       for (const fn of unsubs) fn();
       rtManager.stop();
       client.disconnect();
@@ -283,6 +326,7 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
     } else {
       void rt.start();
     }
+    window.skydiveBridge?.blurFloatingBar();
   };
 
   const handleSubmitText = (e?: React.FormEvent) => {
@@ -290,13 +334,17 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
     const text = inputText.trim();
     if (!text || !sidecarRef.current) return;
     setInputText("");
+    if (document.activeElement instanceof HTMLElement) {
+      document.activeElement.blur();
+    }
+    window.skydiveBridge?.blurFloatingBar();
     if (activeTaskId && (engineState === "planning" || engineState === "acting")) {
       sidecarRef.current.sendSteer(activeTaskId, text);
-      window.skydiveBridge?.broadcastCaption({ role: "user", text: `纠偏：${text}` });
+      showTransientCaption(`纠偏：${text}`);
     } else {
       const tid = sidecarRef.current.sendUserIntent(text, "auto");
       setActiveTaskId(tid);
-      window.skydiveBridge?.broadcastCaption({ role: "user", text });
+      showTransientCaption(`你：${text}`);
     }
   };
 
@@ -307,16 +355,26 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
 
   const phase = resolvePhaseDisplay(sidecarConnected, engineState, voiceActive, micLevel);
   const hasText = inputText.trim().length > 0;
-  const statusLine = voiceActive ? voiceNote || summary : summary;
-  const showStatusStrip = Boolean(statusLine && (voiceActive || phase.busy || !sidecarConnected || engineState === "error"));
+  const isErrorOrOffline = !sidecarConnected || engineState === "error";
+  const statusLine = isErrorOrOffline
+    ? summary
+    : transientCaption?.text || (phase.busy ? summary : voiceActive ? voiceNote : "");
+  const statusDone = !isErrorOrOffline && Boolean(transientCaption?.done);
+  const showActiveApp = Boolean(
+    activeApp &&
+      phase.busy &&
+      !transientCaption &&
+      !/^(skyduplex|miniskydive|electron)(\.exe)?$/i.test(activeApp.trim())
+  );
+  const showStatusStrip = Boolean(statusLine);
 
   return (
     <div className="ms-bar-shell">
-      {/* 顶部细长毛玻璃状态胶囊（有实时转写 / 执行进度 / 错误时浮现） */}
+      {/* 顶部细长毛玻璃状态胶囊（唯一实时转写 / 执行进度 / 错误气泡，随悬浮条移动） */}
       {showStatusStrip && (
         <div className="ms-status-strip drag-region" title={statusLine}>
-          <MSStatusOrb size={13} done={false} />
-          {activeApp && (
+          <MSStatusOrb size={13} done={statusDone} />
+          {showActiveApp && (
             <span style={{ color: "var(--ms-muted)", flexShrink: 0 }}>
               {activeApp} ·
             </span>

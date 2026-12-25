@@ -115,6 +115,40 @@ def test_annotate_pointer_marker_mirrors_overlay_ink_strokes() -> None:
     assert annotated.jpeg_bytes != base.jpeg_bytes
 
 
+def test_annotate_coord_ruler_and_compact_pointer_marker() -> None:
+    """Coordinate ruler ticks render on >=640x360 normalized frames and pointer marker stays compact."""
+    import io
+    from PIL import Image
+    from skydive_agent.actions.parser import parse_action_line
+    from skydive_agent.types import ScreenFrame
+
+    buf = io.BytesIO()
+    Image.new("RGB", (1024, 576), (20, 24, 32)).save(buf, format="JPEG", quality=85)
+    base = ScreenFrame(jpeg_bytes=buf.getvalue(), width=1024, height=576, seq=1)
+
+    ruled = SkyDiveRuntime._annotate_coord_ruler(base, coord_space="1000")
+    assert ruled is not None and ruled.jpeg_bytes != base.jpeg_bytes
+    # Pixel mode skips normalized ruler ticks
+    assert SkyDiveRuntime._annotate_coord_ruler(base, coord_space="pixel") is base
+
+    cmd = parse_action_line("click 696 648")
+    assert cmd is not None
+    marked, pt = SkyDiveRuntime._annotate_pointer_marker(
+        base,
+        [ActionResult(command=cmd, ok=True)],
+        coord_space="1000",
+        draw_coord_ruler=True,
+    )
+    assert marked is not None and pt == (696, 648)
+    with Image.open(io.BytesIO(marked.jpeg_bytes)) as im:
+        # Exact click center (696/1000*1023=712, 648/1000*575=373) should be bright red
+        r, g, b = im.getpixel((712, 373))
+        assert r > 180 and g < 80 and b < 80
+        # 15px below click center (388) must NOT be obscured by an oversized crosshair
+        r2, g2, b2 = im.getpixel((712, 388))
+        assert r2 < 60 and g2 < 60 and b2 < 60
+
+
 # === test_proactive_watch.py ===
 import asyncio
 import copy

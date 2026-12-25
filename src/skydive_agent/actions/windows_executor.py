@@ -258,6 +258,29 @@ class _POINT(ctypes.Structure):
     _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
 
 
+class _RECT(ctypes.Structure):
+    _fields_ = [
+        ("left", ctypes.c_long),
+        ("top", ctypes.c_long),
+        ("right", ctypes.c_long),
+        ("bottom", ctypes.c_long),
+    ]
+
+
+class _GUITHREADINFO(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", ctypes.c_uint32),
+        ("flags", ctypes.c_uint32),
+        ("hwndActive", ctypes.c_void_p),
+        ("hwndFocus", ctypes.c_void_p),
+        ("hwndCapture", ctypes.c_void_p),
+        ("hwndMenuOwner", ctypes.c_void_p),
+        ("hwndMoveSize", ctypes.c_void_p),
+        ("hwndCaret", ctypes.c_void_p),
+        ("rcCaret", _RECT),
+    ]
+
+
 class _SID_AND_ATTRIBUTES(ctypes.Structure):
     _fields_ = [("Sid", ctypes.c_void_p), ("Attributes", ctypes.c_uint32)]
 
@@ -304,6 +327,9 @@ def _configure_uipi_dll_prototypes(kernel32: Any, advapi32: Any, user32: Any, sh
     if hasattr(kernel32, "GetCurrentProcess"):
         kernel32.GetCurrentProcess.argtypes = []
         kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+    if hasattr(kernel32, "GetCurrentThreadId"):
+        kernel32.GetCurrentThreadId.argtypes = []
+        kernel32.GetCurrentThreadId.restype = ctypes.c_uint32
     if hasattr(kernel32, "OpenProcess"):
         kernel32.OpenProcess.argtypes = [ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32]
         kernel32.OpenProcess.restype = ctypes.c_void_p
@@ -357,6 +383,33 @@ def _configure_uipi_dll_prototypes(kernel32: Any, advapi32: Any, user32: Any, sh
     if hasattr(user32, "GetWindowTextW"):
         user32.GetWindowTextW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
         user32.GetWindowTextW.restype = ctypes.c_int
+    if hasattr(user32, "GetClassNameW"):
+        user32.GetClassNameW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_int]
+        user32.GetClassNameW.restype = ctypes.c_int
+    if hasattr(user32, "GetWindow"):
+        user32.GetWindow.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        user32.GetWindow.restype = ctypes.c_void_p
+    if hasattr(user32, "IsWindowVisible"):
+        user32.IsWindowVisible.argtypes = [ctypes.c_void_p]
+        user32.IsWindowVisible.restype = ctypes.c_int
+    if hasattr(user32, "IsIconic"):
+        user32.IsIconic.argtypes = [ctypes.c_void_p]
+        user32.IsIconic.restype = ctypes.c_int
+    if hasattr(user32, "SetForegroundWindow"):
+        user32.SetForegroundWindow.argtypes = [ctypes.c_void_p]
+        user32.SetForegroundWindow.restype = ctypes.c_int
+    if hasattr(user32, "BringWindowToTop"):
+        user32.BringWindowToTop.argtypes = [ctypes.c_void_p]
+        user32.BringWindowToTop.restype = ctypes.c_int
+    if hasattr(user32, "AttachThreadInput"):
+        user32.AttachThreadInput.argtypes = [ctypes.c_uint32, ctypes.c_uint32, ctypes.c_int]
+        user32.AttachThreadInput.restype = ctypes.c_int
+    if hasattr(user32, "GetGUIThreadInfo"):
+        user32.GetGUIThreadInfo.argtypes = [ctypes.c_uint32, ctypes.POINTER(_GUITHREADINFO)]
+        user32.GetGUIThreadInfo.restype = ctypes.c_int
+    if hasattr(user32, "GetWindowLongW"):
+        user32.GetWindowLongW.argtypes = [ctypes.c_void_p, ctypes.c_int]
+        user32.GetWindowLongW.restype = ctypes.c_long
 
     if hasattr(shell32, "ShellExecuteW"):
         shell32.ShellExecuteW.argtypes = [
@@ -540,6 +593,208 @@ def relaunch_windows_as_admin(executable: str | None = None, args: list[str] | N
     params = subprocess.list2cmdline(arg_list) if arg_list else ""
     rc = int(shell32.ShellExecuteW(None, "runas", exe, params, None, 1) or 0)
     return rc > 32
+
+
+_OWN_SHELL_EXES = frozenset({"skyduplex.exe", "miniskydive.exe", "electron.exe"})
+_SHELL_IGNORE_CLASSES = frozenset({"Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"})
+_GW_HWNDNEXT = 2
+_GWL_EXSTYLE = -20
+_WS_EX_TOOLWINDOW = 0x00000080
+_WS_EX_NOACTIVATE = 0x08000000
+
+
+def _activate_window_reliably(
+    user32: Any,
+    kernel32: Any,
+    h_fg: int,
+    h_target: int,
+) -> bool:
+    """Transfer foreground focus to `h_target`, bypassing Windows foreground lock via AttachThreadInput."""
+    attached: list[tuple[int, int]] = []
+    try:
+        can_attach = (
+            kernel32 is not None
+            and hasattr(kernel32, "GetCurrentThreadId")
+            and hasattr(user32, "AttachThreadInput")
+            and hasattr(user32, "GetWindowThreadProcessId")
+        )
+        if can_attach:
+            cur_tid = int(kernel32.GetCurrentThreadId() or 0)
+            dummy_pid = ctypes.c_uint32(0)
+            fg_tid = int(user32.GetWindowThreadProcessId(h_fg, ctypes.byref(dummy_pid)) or 0) if h_fg else 0
+            tgt_tid = int(user32.GetWindowThreadProcessId(h_target, ctypes.byref(dummy_pid)) or 0)
+            if cur_tid and fg_tid and fg_tid != cur_tid:
+                if user32.AttachThreadInput(cur_tid, fg_tid, 1):
+                    attached.append((cur_tid, fg_tid))
+            if cur_tid and tgt_tid and tgt_tid != cur_tid and tgt_tid != fg_tid:
+                if user32.AttachThreadInput(cur_tid, tgt_tid, 1):
+                    attached.append((cur_tid, tgt_tid))
+        if hasattr(user32, "BringWindowToTop"):
+            user32.BringWindowToTop(h_target)
+        ok = bool(user32.SetForegroundWindow(h_target))
+        if ok:
+            time.sleep(0.03)
+            return True
+        # Re-check foreground in case BringWindowToTop succeeded even if SetForegroundWindow returned 0
+        if hasattr(user32, "GetForegroundWindow") and int(user32.GetForegroundWindow() or 0) == int(h_target):
+            time.sleep(0.025)
+            return True
+        return False
+    finally:
+        for t1, t2 in reversed(attached):
+            try:
+                user32.AttachThreadInput(t1, t2, 0)
+            except Exception:
+                pass
+
+
+_EDITABLE_WIN32_CLASSES = frozenset({
+    "edit",
+    "richedit",
+    "richedit20a",
+    "richedit20w",
+    "richedit50w",
+    "richeditd2dpt",
+    "scintilla",
+    "combobox",
+})
+_UIA_TEXT_CONTROL_TYPES = frozenset({"EditControl", "DocumentControl", "ComboBoxControl"})
+
+
+def has_windows_focused_text_input() -> bool:
+    """Best-effort fast check whether a non-SkyDuplex editable text input currently holds Windows keyboard focus."""
+    if sys.platform != "win32":
+        return False
+    try:
+        _, _, user32, _, _ = _get_uipi_dlls()
+        if user32 is None or not hasattr(user32, "GetForegroundWindow"):
+            return False
+        h_fg = int(user32.GetForegroundWindow() or 0)
+        if not h_fg:
+            return False
+        fg_pid_val = ctypes.c_uint32(0)
+        fg_tid = int(user32.GetWindowThreadProcessId(h_fg, ctypes.byref(fg_pid_val)) or 0)
+        fg_pid = int(fg_pid_val.value)
+        if fg_pid:
+            _, _, _, fg_exe = get_process_integrity_info(fg_pid)
+            if fg_exe.lower() in _OWN_SHELL_EXES:
+                return False
+
+        # 1. Fast Win32 GetGUIThreadInfo check (~0.1ms): detects native Win32/RichEdit/Scintilla carets & focus
+        if fg_tid and hasattr(user32, "GetGUIThreadInfo"):
+            gti = _GUITHREADINFO()
+            gti.cbSize = ctypes.sizeof(_GUITHREADINFO)
+            if user32.GetGUIThreadInfo(fg_tid, ctypes.byref(gti)):
+                if gti.hwndCaret:
+                    return True
+                h_focus = int(gti.hwndFocus or 0)
+                if h_focus and hasattr(user32, "GetClassNameW"):
+                    cbuf = ctypes.create_unicode_buffer(64)
+                    if user32.GetClassNameW(h_focus, cbuf, 64) > 0:
+                        if cbuf.value.strip().lower() in _EDITABLE_WIN32_CLASSES:
+                            return True
+
+        # 2. Optional UIA GetFocusedControl check for Chromium / Electron / WinUI / WPF / WeChat inputs
+        try:
+            import uiautomation as auto  # type: ignore[import-not-found]
+
+            initializer = getattr(auto, "UIAutomationInitializerInThread", None)
+            ctx = initializer(debug=False) if callable(initializer) else None
+            if ctx is not None:
+                ctx.__enter__()
+            try:
+                focused = auto.GetFocusedControl()
+                if focused is not None:
+                    ctype = str(getattr(focused, "ControlTypeName", "") or "")
+                    if ctype in _UIA_TEXT_CONTROL_TYPES:
+                        return True
+            finally:
+                if ctx is not None:
+                    ctx.__exit__(None, None, None)
+        except Exception:
+            pass
+    except Exception:
+        return False
+    return False
+
+
+def _yield_focus_if_own_floating_bar() -> bool:
+    """If SkyDuplex's own floating bar holds keyboard focus, hand focus back to the top user window below it.
+
+    Prevents keyboard-only actions like `hotkey ctrl+w` or `type` from landing on SkyDuplex itself
+    right after the user clicks the floating bar's mic button or submits text.
+    """
+    if sys.platform != "win32":
+        return False
+    kernel32, _, user32, _, _ = _get_uipi_dlls()
+    if user32 is None or not all(
+        hasattr(user32, fn)
+        for fn in ("GetForegroundWindow", "GetWindowThreadProcessId", "GetWindow", "IsWindowVisible", "SetForegroundWindow")
+    ):
+        return False
+
+    h_fg = int(user32.GetForegroundWindow() or 0)
+    if not h_fg:
+        return False
+    fg_pid_val = ctypes.c_uint32(0)
+    user32.GetWindowThreadProcessId(h_fg, ctypes.byref(fg_pid_val))
+    fg_pid = int(fg_pid_val.value)
+    if not fg_pid:
+        return False
+    _, _, _, fg_exe = get_process_integrity_info(fg_pid)
+    if fg_exe.lower() not in _OWN_SHELL_EXES:
+        return False
+
+    # Do not steal focus if the user explicitly focused Settings or Confirm dialog
+    if hasattr(user32, "GetWindowTextW"):
+        tbuf = ctypes.create_unicode_buffer(128)
+        if user32.GetWindowTextW(h_fg, tbuf, 128) > 0:
+            fg_title = tbuf.value.strip()
+            if "设置" in fg_title or "确认" in fg_title:
+                return False
+
+    cur = int(user32.GetWindow(h_fg, _GW_HWNDNEXT) or 0)
+    steps = 0
+    while cur and steps < 200:
+        steps += 1
+        try:
+            if not user32.IsWindowVisible(cur):
+                cur = int(user32.GetWindow(cur, _GW_HWNDNEXT) or 0)
+                continue
+            if hasattr(user32, "IsIconic") and user32.IsIconic(cur):
+                cur = int(user32.GetWindow(cur, _GW_HWNDNEXT) or 0)
+                continue
+            if hasattr(user32, "GetWindowLongW"):
+                ex_style = int(user32.GetWindowLongW(cur, _GWL_EXSTYLE) or 0)
+                if ex_style & (_WS_EX_TOOLWINDOW | _WS_EX_NOACTIVATE):
+                    cur = int(user32.GetWindow(cur, _GW_HWNDNEXT) or 0)
+                    continue
+            pid_val = ctypes.c_uint32(0)
+            user32.GetWindowThreadProcessId(cur, ctypes.byref(pid_val))
+            cand_pid = int(pid_val.value)
+            if not cand_pid or cand_pid == fg_pid:
+                cur = int(user32.GetWindow(cur, _GW_HWNDNEXT) or 0)
+                continue
+            _, _, _, cand_exe = get_process_integrity_info(cand_pid)
+            if cand_exe.lower() in _OWN_SHELL_EXES:
+                cur = int(user32.GetWindow(cur, _GW_HWNDNEXT) or 0)
+                continue
+            if hasattr(user32, "GetClassNameW"):
+                cbuf = ctypes.create_unicode_buffer(64)
+                if user32.GetClassNameW(cur, cbuf, 64) > 0 and cbuf.value in _SHELL_IGNORE_CLASSES:
+                    cur = int(user32.GetWindow(cur, _GW_HWNDNEXT) or 0)
+                    continue
+            if hasattr(user32, "GetWindowTextW"):
+                tbuf = ctypes.create_unicode_buffer(128)
+                if user32.GetWindowTextW(cur, tbuf, 128) <= 0 or not tbuf.value.strip():
+                    cur = int(user32.GetWindow(cur, _GW_HWNDNEXT) or 0)
+                    continue
+            if _activate_window_reliably(user32, kernel32, h_fg, cur):
+                return True
+        except Exception:
+            pass
+        cur = int(user32.GetWindow(cur, _GW_HWNDNEXT) or 0)
+    return False
 
 
 def check_windows_uipi_target(px: int | None = None, py: int | None = None) -> tuple[bool, str]:
@@ -1179,7 +1434,7 @@ class WindowsExecutor:
             px, py = _pt(cmd.args["x"], cmd.args["y"])
             _guard_uipi(px, py)
             self._move_abs(px, py)
-            time.sleep(0.01)
+            time.sleep(0.015)
             btn = "right" if verb == "right_click" else str(cmd.args.get("button", "left")).lower()
             if btn == "right":
                 down_f, up_f = MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP
@@ -1187,10 +1442,14 @@ class WindowsExecutor:
                 down_f, up_f = MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP
             else:
                 down_f, up_f = MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP
-            self._send_inputs([self._mouse_input(down_f), self._mouse_input(up_f)])
+            self._send_inputs([self._mouse_input(down_f)])
+            time.sleep(0.018)
+            self._send_inputs([self._mouse_input(up_f)])
             if verb == "double_click":
                 time.sleep(0.035)
-                self._send_inputs([self._mouse_input(down_f), self._mouse_input(up_f)])
+                self._send_inputs([self._mouse_input(down_f)])
+                time.sleep(0.015)
+                self._send_inputs([self._mouse_input(up_f)])
             return
 
         if verb == "mouse_down":
@@ -1287,17 +1546,20 @@ class WindowsExecutor:
             return
 
         if verb == "type":
+            _yield_focus_if_own_floating_bar()
             _guard_uipi(None, None)
             text = str(cmd.args.get("text", ""))
             events = self._unicode_inputs(text)
-            # Chunk into batches of 64 events so large text pastes never overflow UIPI input queue
-            for idx in range(0, len(events), 64):
-                self._send_inputs(events[idx : idx + 64])
-                if idx + 64 < len(events):
+            # Pace Unicode key events in small batches (16 events = 8 UTF-16 units) so Electron /
+            # Chromium contenteditable editors & Chinese IME pipelines never drop rapid bursts.
+            for idx in range(0, len(events), 16):
+                self._send_inputs(events[idx : idx + 16])
+                if idx + 16 < len(events):
                     time.sleep(0.008)
             return
 
         if verb in ("press", "hotkey"):
+            _yield_focus_if_own_floating_bar()
             _guard_uipi(None, None)
             raw_keys = [str(k).strip() for k in cmd.args.get("keys", []) if str(k).strip()]
             if not raw_keys:

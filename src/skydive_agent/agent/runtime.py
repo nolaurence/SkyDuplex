@@ -140,14 +140,74 @@ class SkyDiveRuntime:
         return self._state == "idle" and (self._active_task is None or self._active_task.done())
 
     @staticmethod
+    def _draw_coord_ruler_on_image(im: Image.Image) -> None:
+        """Draw subtle 100..900 edge-only coordinate ticks on top (X) & right (Y) borders.
+
+        Gives Vision LLMs exact 100-unit visual anchors on 16:9 screens without cluttering
+        the interior UI, left sidebars, top-left controls, or bottom taskbar.
+        """
+        w, h = im.size
+        if w < 640 or h < 360:
+            return
+        draw = ImageDraw.Draw(im)
+        # Top edge X-axis ticks (100..900)
+        for val in range(100, 1000, 100):
+            tx = int(round((val / 1000.0) * (w - 1)))
+            draw.line((tx, 0, tx, 7), fill=(255, 224, 64), width=1)
+            lbl = str(val)
+            bx0 = max(1, tx - 10)
+            bx1 = min(w - 2, bx0 + 21)
+            draw.rectangle((bx0, 8, bx1, 19), fill=(12, 16, 24))
+            draw.text((bx0 + 2, 9), lbl, fill=(255, 232, 110))
+        # Right edge Y-axis ticks (100..900)
+        for val in range(100, 1000, 100):
+            ty = int(round((val / 1000.0) * (h - 1)))
+            draw.line((w - 8, ty, w - 1, ty), fill=(255, 224, 64), width=1)
+            lbl = str(val)
+            by0 = max(21, ty - 5)
+            by1 = min(h - 2, by0 + 11)
+            draw.rectangle((w - 30, by0, w - 9, by1), fill=(12, 16, 24))
+            draw.text((w - 28, by0 + 1), lbl, fill=(255, 232, 110))
+
+    @staticmethod
+    def _annotate_coord_ruler(
+        frame: ScreenFrame | None,
+        *,
+        coord_space: str = "1000",
+        jpeg_quality: int = 65,
+    ) -> ScreenFrame | None:
+        if frame is None or (coord_space or "1000").strip().lower() == "pixel":
+            return frame
+        if frame.width < 640 or frame.height < 360:
+            return frame
+        try:
+            with Image.open(io.BytesIO(frame.jpeg_bytes)) as raw_im:
+                im = raw_im.convert("RGB")
+                SkyDiveRuntime._draw_coord_ruler_on_image(im)
+                buf = io.BytesIO()
+                im.save(buf, format="JPEG", quality=max(45, min(90, int(jpeg_quality))))
+                return ScreenFrame(
+                    jpeg_bytes=buf.getvalue(),
+                    width=im.width,
+                    height=im.height,
+                    seq=frame.seq,
+                    ts=frame.ts,
+                    mime_type="image/jpeg",
+                )
+        except Exception:
+            return frame
+
+    @staticmethod
     def _annotate_pointer_marker(
         frame: ScreenFrame | None,
         step_results: list[ActionResult],
         *,
         coord_space: str = "pixel",
+        draw_coord_ruler: bool = False,
+        jpeg_quality: int = 65,
     ) -> tuple[ScreenFrame | None, tuple[int, int] | None]:
-        """Draw a crisp red crosshair at the last pointer target and mirror desktop overlay ink strokes
-        so closed-loop verification sees `OverlayPanel` drawings excluded from ScreenCaptureKit."""
+        """Draw a compact surgical red pinpoint dot at the last pointer target and mirror desktop overlay ink strokes
+        so closed-loop verification sees exact click landing accuracy without covering adjacent buttons."""
         if frame is None:
             return None, None
         pt: tuple[int, int] | None = None
@@ -161,12 +221,20 @@ class SkyDiveRuntime:
                 pt = (int(a["x2"]), int(a["y2"]))
                 break
         ink_cmds = [r.command for r in step_results if r.ok and r.command.verb.lower() in ("circle", "ellipse", "stroke")]
-        if pt is None and not ink_cmds:
+        want_ruler = (
+            draw_coord_ruler
+            and (coord_space or "1000").strip().lower() != "pixel"
+            and frame.width >= 640
+            and frame.height >= 360
+        )
+        if pt is None and not ink_cmds and not want_ruler:
             return frame, None
         try:
             with Image.open(io.BytesIO(frame.jpeg_bytes)) as raw_im:
                 im = raw_im.convert("RGB")
                 w, h = im.size
+                if want_ruler:
+                    SkyDiveRuntime._draw_coord_ruler_on_image(im)
                 draw = ImageDraw.Draw(im)
 
                 def _map_xy(x: float, y: float) -> tuple[float, float]:
@@ -213,14 +281,21 @@ class SkyDiveRuntime:
 
                 if pt is not None:
                     cx_i, cy_i = int(round(_map_xy(pt[0], pt[1])[0])), int(round(_map_xy(pt[0], pt[1])[1]))
-                    rad = 14
-                    draw.ellipse((cx_i - rad - 1, cy_i - rad - 1, cx_i + rad + 1, cy_i + rad + 1), outline=(255, 255, 255), width=2)
-                    draw.ellipse((cx_i - rad, cy_i - rad, cx_i + rad, cy_i + rad), outline=(255, 32, 32), width=3)
-                    draw.line((cx_i - rad - 7, cy_i, cx_i + rad + 7, cy_i), fill=(255, 32, 32), width=2)
-                    draw.line((cx_i, cy_i - rad - 7, cx_i, cy_i + rad + 7), fill=(255, 32, 32), width=2)
-                    draw.ellipse((cx_i - 3, cy_i - 3, cx_i + 3, cy_i + 3), fill=(255, 32, 32))
+                    # Compact surgical marker: exact 2px red pinpoint dot + thin white halo + r=6 ring + broken hairline ticks.
+                    # Keeps the click landing pixel unmistakably clear without overlapping nearby buttons 5-10px away.
+                    ring_r = 6
+                    tick_in = 4
+                    tick_out = 10
+                    draw.ellipse((cx_i - ring_r - 1, cy_i - ring_r - 1, cx_i + ring_r + 1, cy_i + ring_r + 1), outline=(255, 255, 255), width=1)
+                    draw.ellipse((cx_i - ring_r, cy_i - ring_r, cx_i + ring_r, cy_i + ring_r), outline=(255, 32, 32), width=1)
+                    draw.line((cx_i - tick_out, cy_i, cx_i - tick_in, cy_i), fill=(255, 32, 32), width=1)
+                    draw.line((cx_i + tick_in, cy_i, cx_i + tick_out, cy_i), fill=(255, 32, 32), width=1)
+                    draw.line((cx_i, cy_i - tick_out, cx_i, cy_i - tick_in), fill=(255, 32, 32), width=1)
+                    draw.line((cx_i, cy_i + tick_in, cx_i, cy_i + tick_out), fill=(255, 32, 32), width=1)
+                    draw.ellipse((cx_i - 3, cy_i - 3, cx_i + 3, cy_i + 3), fill=(255, 255, 255))
+                    draw.ellipse((cx_i - 2, cy_i - 2, cx_i + 2, cy_i + 2), fill=(255, 24, 24))
                 buf = io.BytesIO()
-                im.save(buf, format="JPEG", quality=65)
+                im.save(buf, format="JPEG", quality=max(45, min(90, int(jpeg_quality))))
                 return ScreenFrame(
                     jpeg_bytes=buf.getvalue(),
                     width=w,
@@ -1031,6 +1106,7 @@ class SkyDiveRuntime:
         consecutive_waits = 0
         from_reflect = False
         post_think_frames: list[ScreenFrame] = []
+        ruler_annotated_seqs: set[int] = set()
         final_status = "max_steps"
         acted_any = (not proactive_watch) and (not early_partial)
 
@@ -1234,6 +1310,23 @@ class SkyDiveRuntime:
                 latest_attached = attach_extra_frames[-1] if attach_extra_frames else attach_frame
                 if latest_attached is not None:
                     self._last_visual_seq_seen = latest_attached.seq
+                    if (
+                        self.cfg.agent.annotate_coord_ruler
+                        and (self.cfg.agent.coord_space or "1000").strip().lower() != "pixel"
+                        and latest_attached.seq not in ruler_annotated_seqs
+                    ):
+                        ruled = self._annotate_coord_ruler(
+                            latest_attached,
+                            coord_space=self.cfg.agent.coord_space,
+                            jpeg_quality=self.cfg.agent.jpeg_quality,
+                        )
+                        if ruled is not None:
+                            ruler_annotated_seqs.add(ruled.seq)
+                            if attach_extra_frames:
+                                attach_extra_frames[-1] = ruled
+                            else:
+                                attach_frame = ruled
+                            latest_attached = ruled
                     if not (step == 1 and (proactive_watch or early_partial or instant_clear)):
                         ui_note = await self._capture_ui_tree_note(latest_attached)
                         if ui_note:
@@ -1485,6 +1578,10 @@ class SkyDiveRuntime:
                         "such as pressing space or clicking play/pause; emit `wait 600` and re-check first.\n"
                     )
                 marker_pt: tuple[int, int] | None = None
+                want_ruler = (
+                    self.cfg.agent.annotate_coord_ruler
+                    and (self.cfg.agent.coord_space or "1000").strip().lower() != "pixel"
+                )
                 if (
                     post_frame is not None
                     and had_gui_action
@@ -1496,7 +1593,21 @@ class SkyDiveRuntime:
                         post_frame,
                         step_results,
                         coord_space=self.cfg.agent.coord_space,
+                        draw_coord_ruler=want_ruler,
+                        jpeg_quality=self.cfg.agent.jpeg_quality,
                     )
+                    if post_frame is not None and want_ruler:
+                        ruler_annotated_seqs.add(post_frame.seq)
+                    capture_ms_actual += (time.perf_counter() - t_ann0) * 1000.0
+                elif post_frame is not None and want_ruler and post_frame.seq not in ruler_annotated_seqs:
+                    t_ann0 = time.perf_counter()
+                    post_frame = self._annotate_coord_ruler(
+                        post_frame,
+                        coord_space=self.cfg.agent.coord_space,
+                        jpeg_quality=self.cfg.agent.jpeg_quality,
+                    )
+                    if post_frame is not None:
+                        ruler_annotated_seqs.add(post_frame.seq)
                     capture_ms_actual += (time.perf_counter() - t_ann0) * 1000.0
                 burst_action_results.extend(step_results)
 
@@ -1574,7 +1685,10 @@ class SkyDiveRuntime:
                         f"{r.command.raw} -> {'OK' if r.ok else f'ERR({r.error})'}" for r in step_results
                     )
                     if marker_pt is not None:
-                        summary += f" (red crosshair marks exact landing point {marker_pt[0]}, {marker_pt[1]})"
+                        summary += (
+                            f" (center red dot marks exact landing point {marker_pt[0]}, {marker_pt[1]}; "
+                            "if the center dot missed the target, adjust X/Y toward the target center)"
+                        )
                     pending_fast_summary = summary
                     from_reflect = False
                     all_steps.append({

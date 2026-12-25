@@ -1,5 +1,6 @@
 import { BrowserWindow, nativeTheme, screen } from "electron";
 import path from "node:path";
+import { resolveAppIconPath } from "./tray";
 
 function titleBarOverlayOptions(): Electron.TitleBarOverlayOptions {
   const isDark = nativeTheme.shouldUseDarkColors;
@@ -70,7 +71,24 @@ export class WindowManager {
       hasShadow: false,
       roundedCorners: false,
       focusable: true,
+      autoHideMenuBar: true,
       webPreferences: this.commonWebPreferences,
+    });
+
+    win.setMenu(null);
+    win.setMenuBarVisibility(false);
+    // Prevent agent-injected or stray Ctrl+W / Alt+F4 / Ctrl+Q / Ctrl+R shortcuts from closing or reloading the bar
+    win.webContents.on("before-input-event", (event, input) => {
+      if (input.type !== "keyDown") return;
+      const key = (input.key || "").toLowerCase();
+      const ctrlOrCmd = input.control || input.meta;
+      if (
+        (ctrlOrCmd && (key === "w" || key === "q" || key === "r" || key === "f4")) ||
+        (input.alt && key === "f4") ||
+        key === "f5"
+      ) {
+        event.preventDefault();
+      }
     });
 
     win.setHasShadow(false);
@@ -89,7 +107,7 @@ export class WindowManager {
     return win;
   }
 
-  /** 全屏点击穿透虚拟光标 + 实时字幕覆盖层 */
+  /** 全屏点击穿透虚拟光标覆盖层 */
   createCursorOverlay(): BrowserWindow {
     if (this.overlayWindow && !this.overlayWindow.isDestroyed()) {
       return this.overlayWindow;
@@ -110,12 +128,29 @@ export class WindowManager {
       skipTaskbar: true,
       alwaysOnTop: true,
       hasShadow: false,
+      enableLargerThanScreen: true,
+      autoHideMenuBar: true,
       webPreferences: this.commonWebPreferences,
     });
 
+    const syncOverlayBounds = () => {
+      if (win.isDestroyed()) return;
+      const b = screen.getPrimaryDisplay().bounds;
+      try {
+        win.setBounds({ x: b.x, y: b.y, width: b.width, height: b.height }, false);
+      } catch {
+        // ignore
+      }
+    };
+
+    win.setMenu(null);
     win.setHasShadow(false);
     win.setAlwaysOnTop(true, "screen-saver");
     win.setIgnoreMouseEvents(true, { forward: true });
+    // Force full display bounds (including taskbar area) so Windows DWM does not clamp overlay height to workArea
+    syncOverlayBounds();
+    win.once("ready-to-show", syncOverlayBounds);
+    screen.on("display-metrics-changed", syncOverlayBounds);
     try {
       win.setContentProtection(true);
     } catch {
@@ -123,6 +158,7 @@ export class WindowManager {
     }
     void win.loadURL(this.surfaceUrl("overlay"));
     win.on("closed", () => {
+      screen.removeListener("display-metrics-changed", syncOverlayBounds);
       this.overlayWindow = null;
     });
     this.overlayWindow = win;
@@ -138,12 +174,14 @@ export class WindowManager {
     }
     const isWin = process.platform === "win32";
     const isMac = process.platform === "darwin";
+    const appIcon = isWin ? resolveAppIconPath() || undefined : undefined;
     const win = new BrowserWindow({
       width: 900,
       height: 660,
       minWidth: 760,
       minHeight: 540,
       title: "SkyDuplex 设置",
+      ...(appIcon ? { icon: appIcon } : {}),
       autoHideMenuBar: true,
       backgroundColor: surfaceBgColor(),
       ...(isWin
@@ -245,6 +283,16 @@ export class WindowManager {
     for (const w of wins) {
       if (w && !w.isDestroyed()) {
         w.webContents.send(channel, data);
+      }
+    }
+  }
+
+  blurFloatingBar(): void {
+    if (this.barWindow && !this.barWindow.isDestroyed() && this.barWindow.isFocused()) {
+      try {
+        this.barWindow.blur();
+      } catch {
+        // ignore
       }
     }
   }

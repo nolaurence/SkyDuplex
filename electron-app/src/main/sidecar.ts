@@ -11,6 +11,8 @@ export class SidecarManager {
   private readonly host = "127.0.0.1";
   private readonly port: number;
   private readonly repoRoot: string;
+  private readonly isPackaged: boolean;
+  private readonly userDataDir: string | null;
   private readonly allowedOrigins: string[];
   private stopping = false;
   private restartCount = 0;
@@ -18,10 +20,18 @@ export class SidecarManager {
   private managed = false;
   private listeners = new Set<(health: SidecarHealth) => void>();
 
-  constructor(options: { port?: number; repoRoot: string; allowedOrigins: string[] }) {
+  constructor(options: {
+    port?: number;
+    repoRoot: string;
+    allowedOrigins: string[];
+    isPackaged?: boolean;
+    userDataDir?: string;
+  }) {
     this.port = options.port ?? 8790;
     this.repoRoot = options.repoRoot;
     this.allowedOrigins = options.allowedOrigins;
+    this.isPackaged = Boolean(options.isPackaged);
+    this.userDataDir = options.userDataDir ?? null;
   }
 
   get baseUrl(): string {
@@ -56,39 +66,84 @@ export class SidecarManager {
     }
   }
 
-  private resolvePythonExecutable(): string {
-    const envPython = process.env.MINISKYDIVE_PYTHON || process.env.SKYDIVE_PYTHON;
-    if (envPython && fs.existsSync(envPython)) {
-      return envPython;
+  private hasSidecarDeps(pythonExe: string): boolean {
+    try {
+      const res = spawnSync(pythonExe, ["-c", "import uvicorn, starlette"], {
+        stdio: "ignore",
+        timeout: 4000,
+        windowsHide: true,
+      });
+      return res.status === 0;
+    } catch {
+      return false;
     }
-    const home = os.homedir();
-    const candidates = [
-      path.join(this.repoRoot, ".venv", "Scripts", "python.exe"),
-      path.join(this.repoRoot, ".venv", "bin", "python"),
-      path.join(home, ".skyduplex", ".venv", "bin", "python"),
-      path.join(home, "projects", "SkyDuplex", ".venv", "bin", "python"),
-      process.env.CONDA_PREFIX ? path.join(process.env.CONDA_PREFIX, "python.exe") : "",
-      process.env.CONDA_PREFIX ? path.join(process.env.CONDA_PREFIX, "bin", "python") : "",
-      process.env.USERPROFILE
-        ? path.join(process.env.USERPROFILE, "miniforge3", "envs", "py312", "python.exe")
-        : "",
-      process.env.USERPROFILE
-        ? path.join(process.env.USERPROFILE, "miniconda3", "envs", "py312", "python.exe")
-        : "",
-      process.env.USERPROFILE
-        ? path.join(process.env.USERPROFILE, "anaconda3", "envs", "py312", "python.exe")
-        : "",
-      ...(process.platform === "darwin"
-        ? ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
-        : []),
-    ].filter(Boolean);
+  }
 
-    for (const cand of candidates) {
+  private resolveBundledPython(): string | null {
+    const bundledCandidates =
+      process.platform === "win32"
+        ? [path.join(this.repoRoot, "python", "python.exe")]
+        : [
+            path.join(this.repoRoot, "python", "bin", "python3"),
+            path.join(this.repoRoot, "python", "bin", "python"),
+          ];
+    for (const cand of bundledCandidates) {
       if (fs.existsSync(cand)) {
         return cand;
       }
     }
-    return process.platform === "win32" ? "python.exe" : "python3";
+    return null;
+  }
+
+  private resolvePythonExecutable(): { executable: string; bundled: boolean } {
+    const envPython = process.env.MINISKYDIVE_PYTHON || process.env.SKYDIVE_PYTHON;
+    if (envPython && fs.existsSync(envPython)) {
+      return { executable: envPython, bundled: false };
+    }
+    const bundledPy = this.resolveBundledPython();
+    if (bundledPy) {
+      return { executable: bundledPy, bundled: true };
+    }
+    const home = os.homedir();
+    const candidates = Array.from(
+      new Set(
+        [
+          path.join(this.repoRoot, ".venv", "Scripts", "python.exe"),
+          path.join(this.repoRoot, ".venv", "bin", "python"),
+          path.join(home, ".skyduplex", ".venv", "Scripts", "python.exe"),
+          path.join(home, ".skyduplex", ".venv", "bin", "python"),
+          path.join(home, "projects", "SkyDuplex", ".venv", "bin", "python"),
+          process.env.CONDA_PREFIX ? path.join(process.env.CONDA_PREFIX, "python.exe") : "",
+          process.env.CONDA_PREFIX ? path.join(process.env.CONDA_PREFIX, "bin", "python") : "",
+          process.env.USERPROFILE
+            ? path.join(process.env.USERPROFILE, "miniforge3", "envs", "py312", "python.exe")
+            : "",
+          process.env.USERPROFILE
+            ? path.join(process.env.USERPROFILE, "miniconda3", "envs", "py312", "python.exe")
+            : "",
+          process.env.USERPROFILE
+            ? path.join(process.env.USERPROFILE, "anaconda3", "envs", "py312", "python.exe")
+            : "",
+          ...(process.platform === "darwin"
+            ? ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
+            : []),
+        ].filter(Boolean)
+      )
+    );
+
+    const existing = candidates.filter((cand) => fs.existsSync(cand));
+    for (const cand of existing) {
+      if (this.hasSidecarDeps(cand)) {
+        return { executable: cand, bundled: false };
+      }
+    }
+    if (existing.length > 0) {
+      return { executable: existing[0], bundled: false };
+    }
+    return {
+      executable: process.platform === "win32" ? "python.exe" : "python3",
+      bundled: false,
+    };
   }
 
   async checkHealth(timeoutMs = 1500): Promise<boolean> {
@@ -115,9 +170,10 @@ export class SidecarManager {
       return this.getStatus();
     }
 
-    const pythonExe = this.resolvePythonExecutable();
+    const { executable: pythonExe, bundled: isBundledPython } = this.resolvePythonExecutable();
     const configPath = path.join(this.repoRoot, "config.toml");
     const args = [
+      ...(isBundledPython ? ["-s"] : []),
       "-m",
       "skydive_agent.cli",
       "serve",
@@ -131,7 +187,7 @@ export class SidecarManager {
     }
 
     const backendSrc = path.join(this.repoRoot, "src");
-    const existingPyPath = process.env.PYTHONPATH || "";
+    const existingPyPath = isBundledPython ? "" : process.env.PYTHONPATH || "";
     const pythonPath = fs.existsSync(backendSrc)
       ? existingPyPath
         ? `${backendSrc}${path.delimiter}${existingPyPath}`
@@ -153,14 +209,31 @@ export class SidecarManager {
       PYTHONUTF8: "1",
       PYTHONIOENCODING: "utf-8",
       ...(pythonPath ? { PYTHONPATH: pythonPath } : {}),
+      ...(isBundledPython ? { PYTHONNOUSERSITE: "1" } : {}),
+      ...(this.isPackaged ? { SKYDIVE_PACKAGED: "1" } : {}),
       SKYDIVE_ALLOWED_ORIGINS: this.allowedOrigins.join(","),
     };
+    if (isBundledPython) {
+      delete env.PYTHONHOME;
+      delete env.CONDA_PREFIX;
+      delete env.VIRTUAL_ENV;
+    }
+
+    let spawnCwd = this.repoRoot;
+    if (this.isPackaged && this.userDataDir) {
+      try {
+        fs.mkdirSync(this.userDataDir, { recursive: true });
+        spawnCwd = this.userDataDir;
+      } catch {
+        // fallback to repoRoot
+      }
+    }
 
     this.managed = true;
     this.emitStatus("starting", false);
 
     const child = spawn(pythonExe, args, {
-      cwd: this.repoRoot,
+      cwd: spawnCwd,
       env,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,

@@ -168,7 +168,8 @@ class AgentConfig:
     virtual_cursor: bool = True  # Show smooth click-through AI virtual pointer overlay on desktop shells
     post_action_settle_ms: int = 250
     adaptive_settle_ms: bool = True  # Cap settle sleep to <=60ms for atomic clicks/keys/scrolls
-    annotate_pointer_marker: bool = True  # Draw red crosshair on post-action JPEG (set False to skip re-encode)
+    annotate_pointer_marker: bool = True  # Draw compact red pinpoint marker on post-action JPEG (set False to skip re-encode)
+    annotate_coord_ruler: bool = True  # Draw subtle 100..900 edge ruler ticks on screenshots sent to VLM for accurate grounding
     post_action_fresh_timeout_ms: int = 400
     auto_capture_screen: bool = False
     # Continuous visual screen-change trigger (audio + vision dual-driven)
@@ -244,7 +245,11 @@ def load_config(path: str | Path | None = None) -> AppConfig:
     cfg = AppConfig()
     if path is not None:
         p = Path(path).expanduser().resolve()
-        in_app_bundle = ".app/Contents/" in p.as_posix()
+        in_app_bundle = (
+            ".app/Contents/" in p.as_posix()
+            or "/resources/backend/" in p.as_posix().lower()
+            or os.environ.get("SKYDIVE_PACKAGED", "").strip().lower() in {"1", "true", "yes"}
+        )
         if in_app_bundle:
             _load_local_env(_default_user_data_dir() / ".env.local")
         _load_local_env(p.parent / ".env.local")
@@ -253,7 +258,7 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         for sec in ("server", "llm", "context", "vad", "asr", "agent"):
             if isinstance(raw.get(sec), dict):
                 _apply_section(getattr(cfg, sec), raw[sec])
-        # Resolve relative runs_dir safely: never write inside a signed/read-only `.app` bundle or read-only DMG!
+        # Resolve relative runs_dir safely: never write inside a signed/read-only `.app` bundle or packaged install dir!
         runs_p = Path(cfg.context.runs_dir).expanduser()
         if not runs_p.is_absolute():
             base_dir = _default_user_data_dir() if (in_app_bundle or not os.access(p.parent, os.W_OK)) else p.parent
@@ -318,6 +323,8 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.agent.adaptive_settle_ms = v.lower() in {"1", "true", "yes", "on"}
     if v := os.environ.get("SKYDIVE_ANNOTATE_POINTER"):
         cfg.agent.annotate_pointer_marker = v.lower() in {"1", "true", "yes", "on"}
+    if v := os.environ.get("SKYDIVE_COORD_RULER"):
+        cfg.agent.annotate_coord_ruler = v.lower() in {"1", "true", "yes", "on"}
     if v := os.environ.get("SKYDIVE_COORD_SPACE"):
         cs_v = v.strip().lower()
         if cs_v in ("pixel", "1000", "normalized"):

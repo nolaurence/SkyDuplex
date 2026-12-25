@@ -346,14 +346,13 @@ export interface ElectronBridgeAPI {
   requestMacOSPermission: (kind: "microphone" | "screen" | "accessibility") => Promise<MacOSPermissionsSnapshot>;
   relaunchApp: () => Promise<void>;
   openSettingsWindow: () => Promise<void>;
+  blurFloatingBar: () => void;
   openExternalUrl: (url: string) => Promise<void>;
   pickDirectory: (defaultPath?: string) => Promise<string | null>;
   pickGgufFiles: (defaultPath?: string) => Promise<string[]>;
   openLocalPath: (dirPath: string) => Promise<void>;
   broadcastCursorTarget: (target: CursorTargetMessage) => void;
   onCursorTarget: (cb: (target: CursorTargetMessage) => void) => () => void;
-  broadcastCaption: (payload: { text: string; role: "user" | "assistant" | "status" }) => void;
-  onCaption: (cb: (payload: { text: string; role: "user" | "assistant" | "status" }) => void) => () => void;
   openConfirmDialog: (req: ConfirmRequestMessage) => Promise<void>;
   onConfirmPayload: (cb: (req: ConfirmRequestMessage) => void) => () => void;
   submitConfirmDecision: (confirmId: string, approved: boolean) => Promise<void>;

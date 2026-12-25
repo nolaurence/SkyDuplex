@@ -36,7 +36,24 @@ async def iter_wav_pcm16(wav_path: str | Path, *, chunk_ms: int = 30, realtime: 
             await asyncio.sleep(chunk_ms / 1000.0)
 
 
-async def iter_microphone_pcm16(*, sample_rate: int = 16000, chunk_ms: int = 30, device: int | str | None = None) -> AsyncIterator[bytes]:
+async def iter_microphone_pcm16(
+    *,
+    sample_rate: int = 16000,
+    chunk_ms: int = 30,
+    device: int | str | None = None,
+    system_aec: bool = True,
+) -> AsyncIterator[bytes]:
+    if system_aec and device is None and sys.platform == "win32":
+        try:
+            from .windows_aec import is_windows_system_aec_available, iter_windows_system_aec_pcm16
+
+            if is_windows_system_aec_available():
+                async for chunk in iter_windows_system_aec_pcm16(sample_rate=sample_rate, chunk_ms=max(20, chunk_ms)):
+                    yield chunk
+                return
+        except Exception:
+            pass
+
     blocksize = int(sample_rate * chunk_ms / 1000)
     try:
         import sounddevice as sd

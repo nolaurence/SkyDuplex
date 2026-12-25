@@ -790,3 +790,94 @@ def test_voice_cua_intent_router_and_fast_open_app():
     r_cfm = classify_voice_cua_intent("确认执行")
     assert r_cfm is not None and r_cfm["name"] == "confirm_cua" and r_cfm["arguments"]["approved"] is True
 
+    # Dictation payloads containing greeting/question words must NOT be dropped by _QUESTION_ONLY_RE
+    for utter in ("输入你好", "帮我输入谢谢", "输入一下这是什么", "点那个输入框", "写个测试"):
+        routed = classify_voice_cua_intent(utter)
+        assert routed is not None and routed["name"] == "run_cua", f"Expected run_cua for {utter!r}, got {routed!r}"
+
+
+def test_direct_type_fast_path_and_ui_focus_tag():
+    from skydive_agent.actions.ui_tree import UIElementNode, format_ui_elements_summary
+    from skydive_agent.sidecar.fast_path import is_follow_up_input_intent, match_direct_type_commands
+
+    c1 = match_direct_type_commands("输入你好。")
+    assert c1 is not None and len(c1) == 1 and c1[0].verb == "type" and c1[0].args["text"] == "你好"
+
+    c2 = match_direct_type_commands('输入"你好。"')
+    assert c2 is not None and len(c2) == 1 and c2[0].args["text"] == "你好。"
+
+    c3 = match_direct_type_commands("帮我输入 hello world 并回车")
+    assert c3 is not None and len(c3) == 2
+    assert c3[0].verb == "type" and c3[0].args["text"] == "hello world"
+    assert c3[1].verb == "press" and c3[1].args["keys"] == ["enter"]
+
+    # Compound intents naming a UI target must stay on System 2 VLM
+    assert match_direct_type_commands("在搜索框输入天气") is None
+    assert match_direct_type_commands("点击输入框并输入你好") is None
+    assert match_direct_type_commands("打开记事本输入你好") is None
+    assert match_direct_type_commands("输入天气然后搜索") is None
+
+    assert is_follow_up_input_intent("输入测试文本") is True
+    assert is_follow_up_input_intent("按回车") is True
+    assert is_follow_up_input_intent("打开浏览器") is False
+
+    # UI tree marks focused input box explicitly for VLM grounding
+    summary = format_ui_elements_summary(
+        [
+            UIElementNode(role="textfield", label="搜索", cx=500, cy=120, focused=True),
+            UIElementNode(role="button", label="提交", cx=620, cy=120, focused=False),
+        ],
+        display_bounds=(0.0, 0.0, 1000.0, 1000.0),
+        coord_space="1000",
+    )
+    assert '- textfield "搜索" @(500,120) [focused]' in summary
+    assert '- button "提交" @(620,120)\n' in summary or summary.endswith('- button "提交" @(620,120)\n')
+
+
+def test_sidecar_full_duplex_click_then_type_chaining_and_fast_fallback(tmp_path: Path):
+    llm = _ScriptedSlowLLM(step_delay_s=0.25)
+    app = _make_test_app(tmp_path, llm=llm)
+    with TestClient(app) as client:
+        with client.websocket_connect("/v1/sidecar") as ws:
+            _ = ws.receive_json()  # initial idle
+
+            # 1. mode="fast" on a visual click command must gracefully fall back to System 2 VLM instead of failing
+            ws.send_json({"type": "user_intent", "id": "t_click_1", "text": "点一下这个输入框", "mode": "fast"})
+            # Wait until Turn 1 starts, then IMMEDIATELY fire Turn 2 "输入你好世界" mid-flight (full-duplex!)
+            for _ in range(8):
+                m = ws.receive_json()
+                if m.get("type") == "task_event" and m.get("taskId") == "t_click_1" and m.get("event") == "started":
+                    break
+
+            ws.send_json({"type": "user_intent", "id": "t_type_2", "text": "输入你好世界。", "mode": "auto"})
+
+            events = []
+            for _ in range(40):
+                m = ws.receive_json()
+                events.append(m)
+                if any(
+                    e.get("type") == "task_event" and e.get("taskId") == "t_type_2" and e.get("event") == "completed"
+                    for e in events
+                ):
+                    break
+
+            # Turn 1 must have COMPLETED (NOT aborted!) and clicked; Turn 2 must have typed "你好世界" via fast path
+            assert any(
+                e.get("type") == "task_event" and e.get("taskId") == "t_click_1" and e.get("event") == "completed"
+                for e in events
+            ), f"Turn 1 click was unexpectedly aborted or failed: {events}"
+            assert not any(
+                e.get("type") == "task_event" and e.get("taskId") == "t_click_1" and e.get("event") == "aborted"
+                for e in events
+            )
+            assert any(
+                e.get("type") == "task_event" and e.get("taskId") == "t_type_2" and e.get("event") == "completed"
+                for e in events
+            )
+            verbs = [(cmd.verb, cmd.args) for cmd in app.state.test_executor.executed]
+            assert any(v == "click" for v, _ in verbs)
+            assert any(v == "type" and a.get("text") == "你好世界" for v, a in verbs)
+            # Turn 2 used System 1 direct-type fast path (no extra VLM confusion call needed!)
+            assert llm.call_count == 1
+
+

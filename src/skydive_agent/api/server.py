@@ -31,6 +31,11 @@ from ..actions.android_executor import list_android_devices
 from ..actions.executor import check_platform_permissions, normalize_device_target
 from ..actions.windows_executor import get_windows_active_window_context, set_windows_dpi_mode
 from ..agent.runtime import SkyDiveRuntime
+from ..audio.windows_aec import (
+    WindowsAecConfig,
+    WindowsSystemAecCapture,
+    is_windows_system_aec_available,
+)
 from ..config import AppConfig, sanitize_ascii_field
 from ..context.history_store import HistoryStore
 from ..llm.antigravity_provider import AntigravityAuthManager
@@ -547,6 +552,105 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         )
         await bridge.run()
 
+    async def audio_mic_ws(ws: WebSocket) -> None:
+        await ws.accept()
+        try:
+            sample_rate = max(8000, min(48000, int(ws.query_params.get("sample_rate", "16000"))))
+        except ValueError:
+            sample_rate = 16000
+        try:
+            chunk_ms = max(20, min(100, int(ws.query_params.get("chunk_ms", "40"))))
+        except ValueError:
+            chunk_ms = 40
+
+        custom_factory = getattr(app.state, "system_aec_factory", None)
+        if custom_factory is None and not is_windows_system_aec_available():
+            await ws.send_json({"type": "mic.unavailable", "reason": "windows_system_aec_unavailable"})
+            await ws.close(code=1000)
+            return
+
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[bytes] = asyncio.Queue(maxsize=64)
+        stop_ev = asyncio.Event()
+
+        def _on_chunk(chunk: bytes) -> None:
+            if stop_ev.is_set() or not chunk:
+                return
+
+            def _put() -> None:
+                if stop_ev.is_set():
+                    return
+                if q.full():
+                    try:
+                        q.get_nowait()
+                    except asyncio.QueueEmpty:
+                        pass
+                try:
+                    q.put_nowait(chunk)
+                except asyncio.QueueFull:
+                    pass
+
+            try:
+                loop.call_soon_threadsafe(_put)
+            except RuntimeError:
+                pass
+
+        cfg = WindowsAecConfig(sample_rate=sample_rate, chunk_ms=chunk_ms)
+        cap = custom_factory(cfg) if callable(custom_factory) else WindowsSystemAecCapture(cfg)
+        try:
+            await asyncio.to_thread(cap.start, _on_chunk)
+        except Exception as exc:
+            await ws.send_json({"type": "mic.unavailable", "reason": str(exc)[:240]})
+            await ws.close(code=1000)
+            return
+
+        async def _watch_disconnect() -> None:
+            try:
+                while not stop_ev.is_set():
+                    msg = await ws.receive()
+                    if msg.get("type") == "websocket.disconnect":
+                        break
+            except Exception:
+                pass
+            finally:
+                stop_ev.set()
+
+        recv_task = asyncio.create_task(_watch_disconnect())
+        try:
+            await ws.send_json(
+                {
+                    "type": "mic.ready",
+                    "backend": "windows_system_aec",
+                    "sampleRate": sample_rate,
+                    "channels": 1,
+                    "format": "pcm16",
+                    "chunkMs": chunk_ms,
+                }
+            )
+            while not stop_ev.is_set():
+                get_task = asyncio.create_task(q.get())
+                stop_task = asyncio.create_task(stop_ev.wait())
+                done, pending = await asyncio.wait(
+                    {get_task, stop_task},
+                    return_when=asyncio.FIRST_COMPLETED,
+                )
+                for p in pending:
+                    p.cancel()
+                if stop_ev.is_set() or get_task not in done:
+                    break
+                chunk = get_task.result()
+                await ws.send_bytes(chunk)
+        except Exception:
+            pass
+        finally:
+            stop_ev.set()
+            recv_task.cancel()
+            try:
+                await asyncio.gather(recv_task, return_exceptions=True)
+            finally:
+                # Always release the Windows microphone handle even if this ASGI task was cancelled.
+                cap.stop()
+
     async def antigravity_auth_status(req: Request) -> JSONResponse:
         refresh = req.query_params.get("refresh") in ("1", "true", "yes")
         return JSONResponse(await auth_manager.check_status(refresh=refresh))
@@ -845,6 +949,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             WebSocketRoute("/v1/session", skydive_session_ws),
             WebSocketRoute("/v1/sidecar", sidecar_ws),
             WebSocketRoute("/v1/local-omni/ws", local_omni_ws),
+            WebSocketRoute("/v1/audio/mic", audio_mic_ws),
         ],
         lifespan=lifespan,
         # Must wrap every route (HTTP and WebSocket): rejects cross-site browser requests and

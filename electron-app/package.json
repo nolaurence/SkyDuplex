@@ -12,8 +12,9 @@
     "build": "npm run build:main && npm run build:renderer",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.main.json --noEmit",
     "start": "npm run build && electron .",
-    "dist:mac": "npm run build && electron-builder --mac dmg --arm64 --publish never -c.electronDist=node_modules/electron/dist -c.mac.identity=null",
-    "dist:nsis": "npm run build && electron-builder --win nsis --x64 --publish never"
+    "prepare:python": "node scripts/prepare-python.mjs",
+    "dist:mac": "npm run prepare:python && npm run build && electron-builder --mac dmg --arm64 --publish never -c.electronDist=node_modules/electron/dist -c.mac.identity=null",
+    "dist:nsis": "npm run prepare:python && npm run build && electron-builder --win nsis --x64 --publish never -c.electronDist=node_modules/electron/dist"
   },
   "build": {
     "appId": "com.skyduplex.desktop",
@@ -47,6 +48,14 @@
       {
         "from": "../pyproject.toml",
         "to": "backend/pyproject.toml"
+      },
+      {
+        "from": "build-python/${os}-${arch}",
+        "to": "backend/python"
+      },
+      {
+        "from": "build/icon.ico",
+        "to": "icon.ico"
       }
     ],
     "mac": {

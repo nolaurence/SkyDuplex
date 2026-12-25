@@ -1,6 +1,7 @@
 """System 1 sub-100ms atomic fast-path router (no VLM round-trip needed)."""
 from __future__ import annotations
 
+import json
 import re
 import sys
 
@@ -49,6 +50,98 @@ _OPEN_APP_RE = re.compile(
     r"^(?:请?(?:帮我|给我|帮我把|把)?)?(?:打开|启动|开启)(?:一下)?\s*(.+?)(?:吧|呗|好吗|可以吗|谢谢|了)?$",
     re.IGNORECASE,
 )
+_DIRECT_TYPE_RE = re.compile(
+    r"^(?:请?(?:帮我|给我)?(?:再|直接|在里面|在这里|往里|往里面)?)?"
+    r"(?:输入|键入|录入|打字|写入|填入|填一下|写一下|写个|打个|输个|输一下|type)"
+    r"(?:一下|内容|文本|文字)?\s*[:：]?\s*(.+)$",
+    re.IGNORECASE,
+)
+_DIRECT_TYPE_TRAILING_ENTER_RE = re.compile(
+    r"^(.*?)(?:(?:并|然后|再|并且)?(?:按一下|按)?回车)\s*$",
+    re.IGNORECASE,
+)
+_DIRECT_TYPE_DISQUALIFY_RE = re.compile(
+    r"(?:然后(?:点|点击|搜索|搜一下|打开|关闭|切换)|再去|接着(?:点|打开|搜))",
+    re.IGNORECASE,
+)
+_EXPLICIT_QUOTES: tuple[tuple[str, str], ...] = (
+    ('"', '"'),
+    ("'", "'"),
+    ("“", "”"),
+    ("「", "」"),
+    ("『", "』"),
+)
+
+
+def extract_direct_type_spec(text: str) -> tuple[str, bool] | None:
+    """Extract `(payload, press_enter)` for unambiguous direct dictation commands into the focused input.
+
+    Returns `None` for compound commands that also specify a UI target (e.g. "在搜索框输入天气",
+    "点击输入框并输入你好", "打开记事本输入你好") so those go to System 2 VLM grounding.
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    m = _DIRECT_TYPE_RE.fullmatch(raw)
+    if not m:
+        return None
+    body = m.group(1).strip()
+    if not body or _DIRECT_TYPE_DISQUALIFY_RE.search(body):
+        return None
+
+    press_enter = False
+    m_ent = _DIRECT_TYPE_TRAILING_ENTER_RE.fullmatch(body)
+    if m_ent and m_ent.group(1).strip():
+        body = m_ent.group(1).strip().rstrip("，,、 ")
+        press_enter = True
+
+    quoted = False
+    for left_q, right_q in _EXPLICIT_QUOTES:
+        if len(body) >= 2 and body.startswith(left_q) and body.endswith(right_q):
+            body = body[len(left_q) : -len(right_q)]
+            quoted = True
+            break
+
+    if not quoted:
+        # Strip trailing ASR auto-punctuation (e.g. SenseVoice appends "。" to "输入你好。")
+        body = re.sub(r"[。，！？]+$", "", body).strip()
+
+    if not body:
+        return None
+    return body, press_enter
+
+
+def match_direct_type_commands(text: str) -> list[ActionCommand] | None:
+    """Match pure direct typing commands (e.g. `输入你好世界`, `帮我输入 hello`, `type foo`)."""
+    spec = extract_direct_type_spec(text)
+    if spec is None:
+        return None
+    payload, press_enter = spec
+    cmds = [
+        ActionCommand(
+            verb="type",
+            args={"text": payload},
+            raw=f"type {json.dumps(payload, ensure_ascii=False)}",
+        )
+    ]
+    if press_enter:
+        cmds.append(ActionCommand(verb="press", args={"keys": ["enter"]}, raw="press enter"))
+    return cmds
+
+
+def is_follow_up_input_intent(text: str) -> bool:
+    """Return True when `text` is a follow-up typing/editing intent that should chain after an in-flight click."""
+    if match_direct_type_commands(text) is not None:
+        return True
+    cleaned = re.sub(r"[。，！？,.!?~～]+$", "", (text or "").strip()).strip()
+    return bool(
+        cleaned
+        and (
+            _ENTER_RE.fullmatch(cleaned)
+            or _PASTE_RE.fullmatch(cleaned)
+            or _SELECT_ALL_RE.fullmatch(cleaned)
+        )
+    )
 
 # Direct Windows / Linux app aliases for sub-100ms System 1 launch (single-step open only)
 _FAST_OPEN_APPS_WIN: dict[str, str] = {

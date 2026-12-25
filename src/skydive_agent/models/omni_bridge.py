@@ -72,9 +72,14 @@ _QUESTION_ONLY_RE = re.compile(
     r"(?:这是什么|是什么|看到什么|打开的是什么|什么意思|为什么|怎么样|你好|哈喽|嗨|谢谢|太快了|放慢|慢一点|听得到吗|能听到吗)",
     re.IGNORECASE,
 )
+_DIRECT_DICTATION_RE = re.compile(
+    r"^(?:请?(?:帮我|给我)?(?:再|直接|在里面|在这里|往里|往里面)?)?(?:输入|键入|录入|打字|写入|填写|填入|填一下|写一下|写个|打个|输个|输一下|type\s+)",
+    re.IGNORECASE,
+)
 _ACTION_VERB_RE = re.compile(
-    r"(?:打开|启动|开启|关闭|关掉|退出|点击|点一下|双击|右键|搜索|搜一下|查一下|输入|打字|发送|新建|"
-    r"创建|删除|最小化|最大化|切换|滚动|往下|往上|返回|刷新|复制|粘贴|撤回|撤销|保存|截图|帮我|给我|"
+    r"(?:打开|启动|开启|关闭|关掉|退出|点击|点一下|点开|点选|点这个|点那个|双击|右键|搜索|搜一下|查一下|输入|键入|录入|打字|写入|填写|填入|发送|新建|"
+    r"创建|删除|最小化|最大化|切换|滚动|往下|往上|返回|刷新|复制|粘贴|撤回|撤销|保存|截图|清空|回车|换行|帮我|给我|"
+    r"点.{0,8}(?:输入框|搜索框|文本框|对话[框栏]|聊天框|地址栏|按钮|图标|链接|这里|那里)|"
     r"open\s+|click\s+|search\s+|close\s+|type\s+|scroll\s+)",
     re.IGNORECASE,
 )
@@ -95,6 +100,10 @@ def classify_voice_cua_intent(transcript: str) -> dict[str, Any] | None:
         return {"name": "run_cua", "arguments": {"intent": cleaned, "mode": "fast"}}
     if _STEER_INTENT_RE.search(cleaned):
         return {"name": "steer_cua", "arguments": {"feedback": cleaned}}
+    # Explicit typing/dictation commands (e.g. "输入你好", "帮我输入谢谢") can contain greeting/question words
+    # as the text payload — route them BEFORE `_QUESTION_ONLY_RE` so payloads like "你好" are never dropped!
+    if _DIRECT_DICTATION_RE.search(cleaned):
+        return {"name": "run_cua", "arguments": {"intent": cleaned, "mode": "auto"}}
     # Skip pure greetings / screen questions (e.g. "你现在看到我打开的是什么", "太快了放慢一点")
     if _QUESTION_ONLY_RE.search(cleaned):
         return None

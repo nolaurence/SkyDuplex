@@ -163,7 +163,9 @@ export function buildMiniCpmO55WsUrl(
 
 const CUA_SYSTEM_INSTRUCTIONS = `你是 SkyDuplex 的全双工实时语音前台助手。
 你的职责是与用户自然、简短地语音交流，并通过异步工具调度后台桌面操控大脑（Python Sidecar）：
-- run_cua(intent, mode): 下发新桌面任务或快捷动作（滚动/撤回/回车/切窗用 mode="fast"，其余用 mode="auto"）。调用会立即返回，绝不等待任务完成。
+- run_cua(intent, mode): 下发新桌面任务或快捷动作（仅纯滚动/撤回/回车/切窗等无坐标快捷键用 mode="fast"；点击输入框/按钮、填写表单、在某处输入文本一律用 mode="auto"）。调用会立即返回，绝不等待任务完成。
+  * 如果用户说“点一下这个输入框，输入 xxx”，请合并为一个完整 intent（如 "点击该输入框并输入：xxx"），mode="auto"。
+  * 如果刚点完输入框，用户紧接着说“输入 xxx / 打字 xxx”，直接调用 run_cua(intent="输入：xxx", mode="auto")，原样保留用户要输入的精确文本，不要改写。
 - steer_cua(taskId, feedback): 任务执行中收到用户纠偏（如“不对，点左边那个”）时立即调用。
 - stop_cua(reason): 用户喊“停/别动/取消”时立即急停。
 - confirm_cua(confirmId, approved): 遇到高危操作待确认时，根据用户口头“确认/取消”立即审批。
@@ -177,8 +179,12 @@ const OPENAI_STYLE_TOOLS = [
     parameters: {
       type: "object",
       properties: {
-        intent: { type: "string", description: "用户要执行的桌面操作意图" },
-        mode: { type: "string", enum: ["fast", "auto"], description: "简单原子操作选 fast，复杂任务选 auto" },
+        intent: { type: "string", description: "用户要执行的桌面操作意图（输入文本时务必原样保留要输入的文字）" },
+        mode: {
+          type: "string",
+          enum: ["fast", "auto"],
+          description: "仅纯快捷键/滚动/回车选 fast；任何点击界面元素或输入文本都选 auto",
+        },
       },
       required: ["intent"],
     },
@@ -509,16 +515,20 @@ export class RealtimeVoiceManager {
     this.ws = ws;
     ws.onopen = async () => {
       this.actions.onConnectionState("connected", "已连接本地流式 ASR (Silero + SenseVoice)");
-      await this.mic.start(16000, {
-        onPcmChunk: (pcm16) => {
-          if (ws.readyState === WebSocket.OPEN) {
-            ws.send(pcm16.buffer.slice(pcm16.byteOffset, pcm16.byteOffset + pcm16.byteLength));
-          }
+      await this.mic.start(
+        16000,
+        {
+          onPcmChunk: (pcm16) => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(pcm16.buffer.slice(pcm16.byteOffset, pcm16.byteOffset + pcm16.byteLength));
+            }
+          },
+          onLevel: (lvl) => this.actions.onMicLevel(lvl),
+          onSpeechStart: () => this.player.flush(),
+          onError: (err) => this.actions.onConnectionState("error", `麦克风启动失败：${err}`),
         },
-        onLevel: (lvl) => this.actions.onMicLevel(lvl),
-        onSpeechStart: () => this.player.flush(),
-        onError: (err) => this.actions.onConnectionState("error", `麦克风启动失败：${err}`),
-      });
+        { sidecarUrl: this.settings.sidecarUrl }
+      );
     };
     ws.onmessage = (ev) => {
       try {
@@ -623,33 +633,37 @@ export class RealtimeVoiceManager {
         this.actions.onConnectionState("connected", `已连接 ${preset.label}（AEC 已开启）`);
       }
 
-      await this.mic.start(preset.sampleRate, {
-        onPcmChunk: (pcm16) => {
-          if (provider !== "minicpm_o_5_5") {
-            this.pushMicChunk(pcm16);
-          }
+      await this.mic.start(
+        preset.sampleRate,
+        {
+          onPcmChunk: (pcm16) => {
+            if (provider !== "minicpm_o_5_5") {
+              this.pushMicChunk(pcm16);
+            }
+          },
+          onFloat32Chunk: (pcmF32) => {
+            if (provider === "minicpm_o_5_5") {
+              this.pushO55Float32Chunk(pcmF32);
+            }
+          },
+          onLevel: (lvl) => this.actions.onMicLevel(lvl),
+          onSpeechStart: () => {
+            // Native full-duplex models (MiniCPM-o 4.5 / 5.5) natively listen while speaking;
+            // NEVER send `response.cancel` on speech start.
+            if (provider !== "local_omni" && provider !== "minicpm_o_5_5") {
+              this.player.flush();
+            }
+            if (provider !== "gemini_live_1" && provider !== "local_omni" && provider !== "minicpm_o_5_5") {
+              this.sendJson({ type: "response.cancel" });
+            }
+          },
+          onError: (err) => {
+            this.lastErrorMsg = `麦克风启动失败：${err}`;
+            this.actions.onConnectionState("error", this.lastErrorMsg);
+          },
         },
-        onFloat32Chunk: (pcmF32) => {
-          if (provider === "minicpm_o_5_5") {
-            this.pushO55Float32Chunk(pcmF32);
-          }
-        },
-        onLevel: (lvl) => this.actions.onMicLevel(lvl),
-        onSpeechStart: () => {
-          // Native full-duplex models (MiniCPM-o 4.5 / 5.5) natively listen while speaking;
-          // NEVER send `response.cancel` on speech start.
-          if (provider !== "local_omni" && provider !== "minicpm_o_5_5") {
-            this.player.flush();
-          }
-          if (provider !== "gemini_live_1" && provider !== "local_omni" && provider !== "minicpm_o_5_5") {
-            this.sendJson({ type: "response.cancel" });
-          }
-        },
-        onError: (err) => {
-          this.lastErrorMsg = `麦克风启动失败：${err}`;
-          this.actions.onConnectionState("error", this.lastErrorMsg);
-        },
-      });
+        { sidecarUrl: this.settings.sidecarUrl }
+      );
     };
 
     ws.onmessage = (ev) => {
@@ -1065,7 +1079,11 @@ export class RealtimeVoiceManager {
       }
       if (etype === "session.created") {
         this.lastErrorMsg = null;
-        this.actions.onConnectionState("connected", "本地全双工已就绪（MiniCPM-o 4.5 · 请直接说话）");
+        const aecNote =
+          this.mic.activeBackend === "windows_system_aec"
+            ? "系统级回声消除已开启 · 请直接说话"
+            : "请直接说话";
+        this.actions.onConnectionState("connected", `本地全双工已就绪（MiniCPM-o 4.5 · ${aecNote}）`);
         return;
       }
       if (etype === "user_transcript" && typeof ev.text === "string" && ev.text.trim()) {

@@ -43,13 +43,14 @@ from ..actions.executor import (
 from ..actions.windows_executor import (
     get_windows_active_window_context,
     get_windows_primary_bounds,
+    has_windows_focused_text_input,
     set_windows_dpi_mode,
 )
 from ..agent.runtime import SkyDiveRuntime
 from ..config import sanitize_ascii_field
 from ..context.history_store import HistoryStore
 from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
-from .fast_path import match_fast_path_commands
+from .fast_path import is_follow_up_input_intent, match_direct_type_commands, match_fast_path_commands
 from .safety import ApprovalGate, assess_action_risk, assess_intent_risk
 
 
@@ -116,6 +117,8 @@ class _SidecarGuardedExecutor:
 
         # 3. Execute on OS via Python's sole-owner executor
         res = await self.inner.execute(cmd, frame)
+        if res.ok and verb in ("click", "double_click"):
+            self._session.record_recent_click(cmd, frame)
         return res
 
 
@@ -181,6 +184,10 @@ class SidecarSession:
         self.current_goal: str | None = None
         self._preapproved_tasks: set[str] = set()
         self._pending_steers: list[str] = []
+        self._queued_intents: list[tuple[str, str, str]] = []
+        self._last_click_at: float = 0.0
+        self._last_click_cmd: ActionCommand | None = None
+        self._last_click_frame: ScreenFrame | None = None
         self._task_runner: asyncio.Task[Any] | None = None
         self._frame_stream_enabled: bool = False
         self._frame_fps: float = max(0.2, min(4.0, float(cfg.agent.sidecar_frame_fps)))
@@ -192,6 +199,14 @@ class SidecarSession:
 
     def is_task_preapproved(self, task_id: str | None) -> bool:
         return bool(task_id and task_id in self._preapproved_tasks)
+
+    def record_recent_click(self, cmd: ActionCommand, frame: ScreenFrame | None) -> None:
+        self._last_click_at = time.monotonic()
+        self._last_click_cmd = cmd
+        self._last_click_frame = frame
+
+    def _has_recent_click(self, window_s: float = 30.0) -> bool:
+        return self._last_click_at > 0.0 and (time.monotonic() - self._last_click_at) <= window_s
 
     def _macos_permission_error(self) -> str | None:
         if sys.platform != "darwin":
@@ -325,15 +340,15 @@ class SidecarSession:
             nx, ny = 0.5, 0.5
             screen_x, screen_y = pw // 2, ph // 2
         elif self.runtime.cfg.agent.coord_space == "pixel":
-            nx = max(0.0, min(1.0, x / max(1.0, float(fw))))
-            ny = max(0.0, min(1.0, y / max(1.0, float(fh))))
-            screen_x = int(round(nx * pw))
-            screen_y = int(round(ny * ph))
+            nx = max(0.0, min(1.0, x / max(1.0, float(fw - 1))))
+            ny = max(0.0, min(1.0, y / max(1.0, float(fh - 1))))
+            screen_x = int(round(nx * max(1, pw - 1)))
+            screen_y = int(round(ny * max(1, ph - 1)))
         else:
             nx = max(0.0, min(1.0, x / 1000.0))
             ny = max(0.0, min(1.0, y / 1000.0))
-            screen_x = int(round(nx * pw))
-            screen_y = int(round(ny * ph))
+            screen_x = int(round(nx * max(1, pw - 1)))
+            screen_y = int(round(ny * max(1, ph - 1)))
 
         label = cmd.raw[:48]
         await self.send_json(
@@ -383,6 +398,7 @@ class SidecarSession:
             await asyncio.gather(runner, return_exceptions=True)
         self._task_runner = None
         self._pending_steers.clear()
+        self._queued_intents.clear()
         if old_tid and emit_aborted:
             await self.push_task_event(old_tid, "aborted", f"任务已中止：{reason}")
         self.current_task_id = None
@@ -395,16 +411,26 @@ class SidecarSession:
         task_id = str(msg.get("id") or f"task_{uuid.uuid4().hex[:10]}")
         mode = str(msg.get("mode") or "auto").strip().lower()
 
-        # Preempt any in-flight task cleanly
+        # Full-duplex sequential chaining: if the user says "点输入框" and immediately follows up with
+        # "输入 xxx" / "回车" while the click task is still finishing, queue the follow-up instead of
+        # aborting the in-flight click (which would otherwise lose the click target & input focus).
         if self._task_runner is not None and not self._task_runner.done():
+            if is_follow_up_input_intent(text) and len(self._queued_intents) < 4:
+                self._queued_intents.append((task_id, text, mode))
+                await self.push_task_event(task_id, "started", f"等待上一步点击完成后立即执行：{text}")
+                return
             await self._cancel_active_runner("superseded_by_new_intent", emit_aborted=True)
 
+        self._start_intent_task(task_id, text, mode)
+
+    def _start_intent_task(self, task_id: str, text: str, mode: str) -> None:
         self.current_task_id = task_id
         self.current_goal = text
         self._pending_steers.clear()
         self._task_runner = asyncio.create_task(self._execute_intent(task_id, text, mode))
 
     async def _execute_intent(self, task_id: str, text: str, mode: str) -> None:
+        completed_ok = False
         try:
             await self.push_task_event(task_id, "started", f"开始执行：{text}")
 
@@ -431,6 +457,21 @@ class SidecarSession:
             # System 1 Fast Path: sub-100ms atomic execution without VLM latency
             t_intent0 = time.perf_counter()
             fast_cmds = match_fast_path_commands(text, frame=self.runtime.latest_frame)
+            if fast_cmds is None:
+                direct_type_cmds = match_direct_type_commands(text)
+                if direct_type_cmds is not None:
+                    recent_click = self._has_recent_click(window_s=30.0)
+                    os_focused = False
+                    if not recent_click and mode != "fast":
+                        os_focused = await asyncio.to_thread(has_windows_focused_text_input)
+                    if mode == "fast" or recent_click or os_focused:
+                        # If a click happened moments ago, ensure brief focus settle before typing
+                        if recent_click:
+                            since_click_s = time.monotonic() - self._last_click_at
+                            if 0.0 <= since_click_s < 0.14:
+                                await asyncio.sleep(0.14 - since_click_s)
+                        fast_cmds = direct_type_cmds
+
             if fast_cmds is not None and mode in ("fast", "auto"):
                 await self.push_status("acting", f"快路径执行：{text}", task_id=task_id)
                 for cmd in fast_cmds:
@@ -447,12 +488,16 @@ class SidecarSession:
                 )
                 await self.push_task_event(task_id, "completed", f"已完成：{text}")
                 await self.push_status("idle", f"已完成：{text}", task_id=None)
+                completed_ok = True
                 return
 
             if mode == "fast":
-                await self.push_task_event(task_id, "failed", f"快路径不支持该复杂指令，请使用 auto 模式：{text}")
-                await self.push_status("idle", "快路径未匹配，已回退空闲", task_id=None)
-                return
+                # Gracefully fall back to System 2 VLM instead of hard-failing when the voice model
+                # misclassifies a visual click/type request as `mode="fast"`.
+                print(
+                    f"[FAST_PATH] miss for mode=fast ({text!r}), escalating to System 2 VLM",
+                    flush=True,
+                )
 
             # Fail fast on macOS when Screen Recording or Accessibility permission is missing
             # (avoids blank-screen VLM loops and 12-round reflection loops on click failure)
@@ -493,6 +538,7 @@ class SidecarSession:
                 if status == "completed":
                     await self.push_task_event(task_id, "completed", f"任务完成：{text}")
                     await self.push_status("idle", f"已完成：{text}", task_id=None)
+                    completed_ok = True
                 elif status == "stopped":
                     await self.push_task_event(task_id, "aborted", "任务已中止")
                     await self.push_status("idle", "已中止当前任务", task_id=None)
@@ -511,6 +557,11 @@ class SidecarSession:
             if self.current_task_id == task_id:
                 self.current_task_id = None
                 self.current_goal = None
+            if completed_ok and not self._closed and self._queued_intents:
+                next_tid, next_text, next_mode = self._queued_intents.pop(0)
+                self._start_intent_task(next_tid, next_text, next_mode)
+            elif not completed_ok and self._queued_intents:
+                self._queued_intents.clear()
 
     async def handle_steer(self, msg: dict[str, Any]) -> None:
         feedback = str(msg.get("feedback") or "").strip()

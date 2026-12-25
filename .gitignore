@@ -37,3 +37,7 @@ android/keystore/
 electron-app/node_modules/
 electron-app/dist/
 electron-app/release/
+electron-app/build-python/
+
+# Local IDE metadata
+.idea/

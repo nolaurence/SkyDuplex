@@ -1,4 +1,4 @@
-import { app, dialog, ipcMain, nativeTheme, session, shell, systemPreferences, Tray } from "electron";
+import { app, dialog, ipcMain, Menu, nativeTheme, session, shell, systemPreferences, Tray } from "electron";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -58,6 +58,8 @@ function startStaticRendererServer(distDir: string): Promise<{ server: http.Serv
 }
 
 app.setName("SkyDuplex");
+// Enable browser-wide AudioService AEC as defense-in-depth for macOS/Linux and fallback capture
+app.commandLine.appendSwitch("enable-features", "ChromeWideEchoCancellation");
 
 function settingsFilePath(): string {
   return path.join(app.getPath("userData"), "settings.json");
@@ -113,6 +115,12 @@ if (!gotLock) {
   app.whenReady().then(async () => {
     currentSettings = loadSettings();
 
+    // Remove Electron's default application menu on Windows/Linux so default accelerators
+    // (Ctrl+W close window, Ctrl+Q quit, Ctrl+R reload) never close SkyDuplex during agent hotkeys.
+    if (process.platform !== "darwin") {
+      Menu.setApplicationMenu(null);
+    }
+
     // Auto-grant microphone permission inside our own trusted local origin for Chromium AEC
     session.defaultSession.setPermissionRequestHandler((_wc, permission, callback) => {
       if (permission === "media") {
@@ -137,7 +145,13 @@ if (!gotLock) {
     const repoRoot = app.isPackaged
       ? path.join(process.resourcesPath, "backend")
       : path.resolve(__dirname, "../../../..");
-    sidecar = new SidecarManager({ port: 8790, repoRoot, allowedOrigins });
+    sidecar = new SidecarManager({
+      port: 8790,
+      repoRoot,
+      allowedOrigins,
+      isPackaged: app.isPackaged,
+      userDataDir: app.getPath("userData"),
+    });
     windows = new WindowManager({
       preloadPath: resolvePreloadPath(),
       basePageUrl,
@@ -222,6 +236,9 @@ if (!gotLock) {
     ipcMain.handle("window:open-settings", () => {
       windows?.openSettings();
     });
+    ipcMain.on("window:blur-bar", () => {
+      windows?.blurFloatingBar();
+    });
     ipcMain.handle("shell:open-external", async (_ev, url: string) => {
       if (typeof url === "string" && /^https?:\/\//i.test(url)) {
         await shell.openExternal(url);
@@ -270,9 +287,6 @@ if (!gotLock) {
     });
     ipcMain.on("overlay:cursor", (_ev, target) => {
       windows?.overlayWindow?.webContents.send("overlay:cursor", target);
-    });
-    ipcMain.on("overlay:caption", (_ev, payload) => {
-      windows?.overlayWindow?.webContents.send("overlay:caption", payload);
     });
     ipcMain.handle("confirm:open", (_ev, req: ConfirmRequestMessage) => {
       activeConfirmId = req.confirmId;
@@ -328,9 +342,11 @@ if (!gotLock) {
 
     windows.createCursorOverlay();
     const barWin = windows.createFloatingBar();
-    barWin.on("closed", () => {
+    // Never let an accidental WM_CLOSE / Alt+F4 / Ctrl+W kill the entire app; only tray Quit exits.
+    barWin.on("close", (event) => {
       if (!isQuitting) {
-        app.quit();
+        event.preventDefault();
+        barWin.hide();
       }
     });
 

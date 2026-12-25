@@ -1,7 +1,18 @@
 /**
- * Chromium 原生 AEC 回声消除麦克风采集与低延迟 PCM16 / Float32 语音播放器
- * 强制开启 echoCancellation / noiseSuppression / autoGainControl，避免外放语音误触发自我打断。
+ * 麦克风回声消除采集与低延迟 PCM16 / Float32 语音播放器
+ *
+ * - Windows 优先走 Python Sidecar 的系统级 WASAPI Loopback AEC（`/v1/audio/mic`，基于 Windows Voice Capture DSP），
+ *   可同时消除本机浏览器/视频播放器外放或耳机串音以及本应用 TTS 语音，避免视频声音混入 MiniCPM-o 4.5 与 ASR 输入。
+ * - macOS / Linux 或系统级 AEC 不可用时自动无缝回退至 Chromium 原生 WebRTC AEC (`getUserMedia`)。
  */
+
+export type MicCaptureBackend = "windows_system_aec" | "browser_aec";
+
+export interface MicCaptureOptions {
+  sidecarUrl?: string;
+  preferSystemAec?: boolean;
+  onBackendReady?: (backend: MicCaptureBackend) => void;
+}
 
 export interface MicCaptureCallbacks {
   onPcmChunk: (pcm16: Int16Array, sampleRate: number) => void;
@@ -97,11 +108,23 @@ export function decodeFloat32Base64(b64: string): Float32Array {
   return out;
 }
 
+function isWindowsRenderer(): boolean {
+  return typeof navigator !== "undefined" && /Windows/i.test(navigator.userAgent);
+}
+
+function buildSidecarMicWsUrl(sidecarUrl: string, sampleRate: number): string {
+  const base = sidecarUrl.trim().replace(/\/+$/, "").replace(/^http/i, "ws");
+  return `${base}/v1/audio/mic?sample_rate=${encodeURIComponent(String(sampleRate))}&chunk_ms=40`;
+}
+
 export class AecMicrophoneCapture {
   private stream: MediaStream | null = null;
   private ctx: AudioContext | null = null;
   private processor: ScriptProcessorNode | null = null;
   private source: MediaStreamAudioSourceNode | null = null;
+  private sidecarWs: WebSocket | null = null;
+  private backend: MicCaptureBackend | null = null;
+  private sessionGen = 0;
   private targetRate = 24000;
   private active = false;
   private speaking = false;
@@ -117,24 +140,242 @@ export class AecMicrophoneCapture {
     return this.active;
   }
 
-  async start(targetSampleRate: number, callbacks: MicCaptureCallbacks): Promise<void> {
-    if (this.active) return;
-    this.targetRate = targetSampleRate;
+  get activeBackend(): MicCaptureBackend | null {
+    return this.backend;
+  }
+
+  private emitFromFloat32(
+    input: Float32Array,
+    inputRate: number,
+    callbacks: MicCaptureCallbacks
+  ): void {
+    let sumSq = 0;
+    for (let i = 0; i < input.length; i++) {
+      sumSq += input[i] * input[i];
+    }
+    const rms = Math.sqrt(sumSq / Math.max(1, input.length));
+    const now = Date.now();
+    if (now - this.lastLevelEmitMs >= 120) {
+      this.lastLevelEmitMs = now;
+      callbacks.onLevel?.(Math.min(1, rms * 4.5));
+    }
+
+    if (rms > this.speechThreshold) {
+      if (!this.speaking) {
+        this.speaking = true;
+        callbacks.onSpeechStart?.();
+      }
+      this.lastSpeechMs = now;
+    } else if (this.speaking && now - this.lastSpeechMs > 500) {
+      this.speaking = false;
+    }
+
+    const f32 = resampleFloat32(input, inputRate, this.targetRate);
+    if (callbacks.onFloat32Chunk) {
+      callbacks.onFloat32Chunk(f32, this.targetRate);
+    }
+    const pcm16 = new Int16Array(f32.length);
+    for (let i = 0; i < f32.length; i++) {
+      const s = Math.max(-1, Math.min(1, f32[i]));
+      pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+    callbacks.onPcmChunk(pcm16, this.targetRate);
+  }
+
+  private emitFromPcm16(
+    pcm16In: Int16Array,
+    inputRate: number,
+    callbacks: MicCaptureCallbacks
+  ): void {
+    if (pcm16In.length === 0) return;
+    let sumSq = 0;
+    for (let i = 0; i < pcm16In.length; i++) {
+      const s = pcm16In[i] / 32768;
+      sumSq += s * s;
+    }
+    const rms = Math.sqrt(sumSq / Math.max(1, pcm16In.length));
+    const now = Date.now();
+    if (now - this.lastLevelEmitMs >= 120) {
+      this.lastLevelEmitMs = now;
+      callbacks.onLevel?.(Math.min(1, rms * 4.5));
+    }
+
+    if (rms > this.speechThreshold) {
+      if (!this.speaking) {
+        this.speaking = true;
+        callbacks.onSpeechStart?.();
+      }
+      this.lastSpeechMs = now;
+    } else if (this.speaking && now - this.lastSpeechMs > 500) {
+      this.speaking = false;
+    }
+
+    if (inputRate === this.targetRate) {
+      if (callbacks.onFloat32Chunk) {
+        const f32 = new Float32Array(pcm16In.length);
+        for (let i = 0; i < pcm16In.length; i++) {
+          f32[i] = pcm16In[i] / 32768;
+        }
+        callbacks.onFloat32Chunk(f32, this.targetRate);
+      }
+      callbacks.onPcmChunk(pcm16In, this.targetRate);
+      return;
+    }
+
+    const f32In = new Float32Array(pcm16In.length);
+    for (let i = 0; i < pcm16In.length; i++) {
+      f32In[i] = pcm16In[i] / 32768;
+    }
+    const f32 = resampleFloat32(f32In, inputRate, this.targetRate);
+    if (callbacks.onFloat32Chunk) {
+      callbacks.onFloat32Chunk(f32, this.targetRate);
+    }
+    const pcm16 = new Int16Array(f32.length);
+    for (let i = 0; i < f32.length; i++) {
+      const s = Math.max(-1, Math.min(1, f32[i]));
+      pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+    }
+    callbacks.onPcmChunk(pcm16, this.targetRate);
+  }
+
+  private tryStartSidecarSystemAec(
+    gen: number,
+    targetSampleRate: number,
+    sidecarUrl: string,
+    callbacks: MicCaptureCallbacks,
+    options?: MicCaptureOptions
+  ): Promise<boolean> {
+    return new Promise((resolve) => {
+      let settled = false;
+      let ready = false;
+      let actualRate = targetSampleRate;
+      const wsUrl = buildSidecarMicWsUrl(sidecarUrl, targetSampleRate);
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(wsUrl);
+      } catch {
+        resolve(false);
+        return;
+      }
+      ws.binaryType = "arraybuffer";
+      this.sidecarWs = ws;
+
+      const finish = (ok: boolean) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        if (!ok && this.sidecarWs === ws) {
+          this.sidecarWs = null;
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+        }
+        resolve(ok);
+      };
+
+      const timer = setTimeout(() => {
+        finish(false);
+      }, 2500);
+
+      ws.onmessage = (ev) => {
+        if (gen !== this.sessionGen) {
+          try {
+            ws.close();
+          } catch {
+            // ignore
+          }
+          finish(false);
+          return;
+        }
+        if (typeof ev.data === "string") {
+          try {
+            const msg = JSON.parse(ev.data) as {
+              type?: string;
+              backend?: string;
+              sampleRate?: number;
+            };
+            if (msg.type === "mic.ready") {
+              ready = true;
+              if (typeof msg.sampleRate === "number" && msg.sampleRate >= 8000) {
+                actualRate = msg.sampleRate;
+              }
+              this.active = true;
+              this.backend = "windows_system_aec";
+              options?.onBackendReady?.("windows_system_aec");
+              finish(true);
+            } else if (msg.type === "mic.unavailable") {
+              finish(false);
+            }
+          } catch {
+            // ignore non-json control message
+          }
+          return;
+        }
+        if (!ready || !this.active) return;
+        if (ev.data instanceof ArrayBuffer && ev.data.byteLength >= 2) {
+          const usable = ev.data.byteLength - (ev.data.byteLength % 2);
+          const pcm16 = new Int16Array(ev.data, 0, usable / 2);
+          this.emitFromPcm16(pcm16, actualRate, callbacks);
+        }
+      };
+
+      ws.onerror = () => {
+        if (!ready) {
+          finish(false);
+        }
+      };
+
+      ws.onclose = () => {
+        if (this.sidecarWs === ws) {
+          this.sidecarWs = null;
+        }
+        if (!ready) {
+          finish(false);
+          return;
+        }
+        // Unexpected mid-session drop: transparently fall back to Chromium getUserMedia AEC
+        if (gen === this.sessionGen && this.active && this.backend === "windows_system_aec") {
+          this.active = false;
+          this.backend = null;
+          void this.startBrowserMic(gen, targetSampleRate, callbacks, options);
+        }
+      };
+    });
+  }
+
+  private async startBrowserMic(
+    gen: number,
+    targetSampleRate: number,
+    callbacks: MicCaptureCallbacks,
+    options?: MicCaptureOptions
+  ): Promise<void> {
     try {
-      this.stream = await navigator.mediaDevices.getUserMedia({
+      const isWin = isWindowsRenderer();
+      const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
           noiseSuppression: true,
-          autoGainControl: true,
+          autoGainControl: !isWin,
           channelCount: 1,
           sampleRate: targetSampleRate,
         },
         video: false,
       });
+      if (gen !== this.sessionGen) {
+        for (const t of stream.getTracks()) t.stop();
+        return;
+      }
+      this.stream = stream;
 
       this.ctx = new AudioContext({ sampleRate: targetSampleRate });
       if (this.ctx.state === "suspended") {
         await this.ctx.resume();
+      }
+      if (gen !== this.sessionGen) {
+        this.stop();
+        return;
       }
       this.source = this.ctx.createMediaStreamSource(this.stream);
       // 2048 samples @ 16kHz/24kHz; route through a zero-gain node so Chromium keeps clocking
@@ -144,54 +385,71 @@ export class AecMicrophoneCapture {
       silentSink.gain.value = 0;
 
       this.processor.onaudioprocess = (ev) => {
-        if (!this.active || !this.ctx) return;
+        if (!this.active || !this.ctx || gen !== this.sessionGen) return;
         const input = ev.inputBuffer.getChannelData(0);
-        let sumSq = 0;
-        for (let i = 0; i < input.length; i++) {
-          sumSq += input[i] * input[i];
-        }
-        const rms = Math.sqrt(sumSq / Math.max(1, input.length));
-        const now = Date.now();
-        if (now - this.lastLevelEmitMs >= 120) {
-          this.lastLevelEmitMs = now;
-          callbacks.onLevel?.(Math.min(1, rms * 4.5));
-        }
-
-        if (rms > this.speechThreshold) {
-          if (!this.speaking) {
-            this.speaking = true;
-            callbacks.onSpeechStart?.();
-          }
-          this.lastSpeechMs = now;
-        } else if (this.speaking && now - this.lastSpeechMs > 500) {
-          this.speaking = false;
-        }
-
-        const f32 = resampleFloat32(input, this.ctx.sampleRate, this.targetRate);
-        if (callbacks.onFloat32Chunk) {
-          callbacks.onFloat32Chunk(f32, this.targetRate);
-        }
-        const pcm16 = new Int16Array(f32.length);
-        for (let i = 0; i < f32.length; i++) {
-          const s = Math.max(-1, Math.min(1, f32[i]));
-          pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-        }
-        callbacks.onPcmChunk(pcm16, this.targetRate);
+        this.emitFromFloat32(input, this.ctx.sampleRate, callbacks);
       };
 
       this.source.connect(this.processor);
       this.processor.connect(silentSink);
       silentSink.connect(this.ctx.destination);
       this.active = true;
+      this.backend = "browser_aec";
+      options?.onBackendReady?.("browser_aec");
     } catch (err) {
-      this.stop();
-      callbacks.onError?.(err instanceof Error ? err.message : String(err));
+      if (gen === this.sessionGen) {
+        this.stop();
+        callbacks.onError?.(err instanceof Error ? err.message : String(err));
+      }
     }
   }
 
+  async start(
+    targetSampleRate: number,
+    callbacks: MicCaptureCallbacks,
+    options?: MicCaptureOptions
+  ): Promise<void> {
+    if (this.active) return;
+    const gen = ++this.sessionGen;
+    this.targetRate = targetSampleRate;
+    this.speaking = false;
+    this.backend = null;
+
+    const wantSystemAec =
+      options?.preferSystemAec !== false &&
+      Boolean(options?.sidecarUrl) &&
+      isWindowsRenderer();
+
+    if (wantSystemAec && options?.sidecarUrl) {
+      const ok = await this.tryStartSidecarSystemAec(
+        gen,
+        targetSampleRate,
+        options.sidecarUrl,
+        callbacks,
+        options
+      );
+      if (ok || gen !== this.sessionGen) {
+        return;
+      }
+    }
+
+    await this.startBrowserMic(gen, targetSampleRate, callbacks, options);
+  }
+
   stop(): void {
+    this.sessionGen += 1;
     this.active = false;
     this.speaking = false;
+    this.backend = null;
+    if (this.sidecarWs) {
+      const ws = this.sidecarWs;
+      this.sidecarWs = null;
+      try {
+        ws.close(1000, "mic_stop");
+      } catch {
+        // ignore
+      }
+    }
     try {
       this.processor?.disconnect();
       this.source?.disconnect();

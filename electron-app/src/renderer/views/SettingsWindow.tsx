@@ -57,7 +57,7 @@ import {
   type RealtimeProviderId,
   type SidecarDevicePermissions,
 } from "../../shared/protocol";
-import { MSStatusOrb } from "../components/MSComponents";
+import brandLogoUrl from "../assets/logo.png";
 import { buildMiniCpmO55WsUrl, REALTIME_PRESETS } from "../realtime/manager";
 import { SidecarClient } from "../sidecar/client";
 
@@ -721,7 +721,11 @@ function SettingsWindowInner({ isDark }: { isDark: boolean }) {
 
           {/* 品牌区 */}
           <Flex align="center" gap={10} className="drag-region" style={{ padding: "2px 16px 14px 16px" }}>
-            <MSStatusOrb size={24} />
+            <img
+              src={brandLogoUrl}
+              alt="SkyDuplex"
+              style={{ width: 28, height: 28, borderRadius: 6, flexShrink: 0, display: "block" }}
+            />
             <div style={{ minWidth: 0 }}>
               <div style={{ fontSize: 14, fontWeight: 600, lineHeight: 1.25 }}>SkyDuplex</div>
               <Text type="secondary" style={{ fontSize: 11.5 }}>
