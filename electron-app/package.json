@@ -23,7 +23,7 @@
     "npmRebuild": false,
     "afterPack": "scripts/afterPack.cjs",
     "directories": {
-      "output": "release",
+      "output": "../release",
       "buildResources": "build"
     },
     "files": [

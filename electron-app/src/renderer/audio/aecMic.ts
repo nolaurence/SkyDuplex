@@ -123,6 +123,8 @@ export class AecMicrophoneCapture {
   private processor: ScriptProcessorNode | null = null;
   private source: MediaStreamAudioSourceNode | null = null;
   private sidecarWs: WebSocket | null = null;
+  private sidecarWatchdog: ReturnType<typeof setInterval> | null = null;
+  private lastSidecarFrameMs = 0;
   private backend: MicCaptureBackend | null = null;
   private sessionGen = 0;
   private targetRate = 24000;
@@ -266,6 +268,7 @@ export class AecMicrophoneCapture {
         clearTimeout(timer);
         if (!ok && this.sidecarWs === ws) {
           this.sidecarWs = null;
+          this.clearSidecarWatchdog();
           try {
             ws.close();
           } catch {
@@ -277,7 +280,25 @@ export class AecMicrophoneCapture {
 
       const timer = setTimeout(() => {
         finish(false);
-      }, 2500);
+      }, 3000);
+
+      const triggerFallback = () => {
+        if (gen !== this.sessionGen || !this.active || this.backend !== "windows_system_aec") {
+          return;
+        }
+        this.clearSidecarWatchdog();
+        if (this.sidecarWs === ws) {
+          this.sidecarWs = null;
+        }
+        try {
+          ws.close(1000, "aec_stall_fallback");
+        } catch {
+          // ignore
+        }
+        this.active = false;
+        this.backend = null;
+        void this.startBrowserMic(gen, targetSampleRate, callbacks, options);
+      };
 
       ws.onmessage = (ev) => {
         if (gen !== this.sessionGen) {
@@ -303,6 +324,19 @@ export class AecMicrophoneCapture {
               }
               this.active = true;
               this.backend = "windows_system_aec";
+              this.lastSidecarFrameMs = Date.now();
+              this.clearSidecarWatchdog();
+              // Watchdog: if Sidecar AEC stops delivering audio frames (e.g. silent stall),
+              // transparently fall back to Chromium getUserMedia so the user never loses voice input.
+              this.sidecarWatchdog = setInterval(() => {
+                if (gen !== this.sessionGen || !this.active || this.backend !== "windows_system_aec") {
+                  this.clearSidecarWatchdog();
+                  return;
+                }
+                if (Date.now() - this.lastSidecarFrameMs > 2500) {
+                  triggerFallback();
+                }
+              }, 800);
               options?.onBackendReady?.("windows_system_aec");
               finish(true);
             } else if (msg.type === "mic.unavailable") {
@@ -315,6 +349,7 @@ export class AecMicrophoneCapture {
         }
         if (!ready || !this.active) return;
         if (ev.data instanceof ArrayBuffer && ev.data.byteLength >= 2) {
+          this.lastSidecarFrameMs = Date.now();
           const usable = ev.data.byteLength - (ev.data.byteLength % 2);
           const pcm16 = new Int16Array(ev.data, 0, usable / 2);
           this.emitFromPcm16(pcm16, actualRate, callbacks);
@@ -328,6 +363,7 @@ export class AecMicrophoneCapture {
       };
 
       ws.onclose = () => {
+        this.clearSidecarWatchdog();
         if (this.sidecarWs === ws) {
           this.sidecarWs = null;
         }
@@ -336,13 +372,16 @@ export class AecMicrophoneCapture {
           return;
         }
         // Unexpected mid-session drop: transparently fall back to Chromium getUserMedia AEC
-        if (gen === this.sessionGen && this.active && this.backend === "windows_system_aec") {
-          this.active = false;
-          this.backend = null;
-          void this.startBrowserMic(gen, targetSampleRate, callbacks, options);
-        }
+        triggerFallback();
       };
     });
+  }
+
+  private clearSidecarWatchdog(): void {
+    if (this.sidecarWatchdog !== null) {
+      clearInterval(this.sidecarWatchdog);
+      this.sidecarWatchdog = null;
+    }
   }
 
   private async startBrowserMic(
@@ -352,12 +391,11 @@ export class AecMicrophoneCapture {
     options?: MicCaptureOptions
   ): Promise<void> {
     try {
-      const isWin = isWindowsRenderer();
       const stream = await navigator.mediaDevices.getUserMedia({
         audio: {
           echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: !isWin,
+          noiseSuppression: false,
+          autoGainControl: false,
           channelCount: 1,
           sampleRate: targetSampleRate,
         },
@@ -441,6 +479,7 @@ export class AecMicrophoneCapture {
     this.active = false;
     this.speaking = false;
     this.backend = null;
+    this.clearSidecarWatchdog();
     if (this.sidecarWs) {
       const ws = this.sidecarWs;
       this.sidecarWs = null;

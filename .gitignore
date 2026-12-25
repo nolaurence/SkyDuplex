@@ -38,6 +38,7 @@ electron-app/node_modules/
 electron-app/dist/
 electron-app/release/
 electron-app/build-python/
+/release/
 
 # Local IDE metadata
 .idea/

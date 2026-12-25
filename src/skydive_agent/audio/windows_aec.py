@@ -129,6 +129,10 @@ if _IS_WIN:
     _IID_IPropertyStore = _GUID.from_str("{886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99}")
     _CLSID_MMDeviceEnumerator = _GUID.from_str("{BCDE0395-E52F-467C-8E3D-C4579291692E}")
     _IID_IMMDeviceEnumerator = _GUID.from_str("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
+    _IID_IAudioClient = _GUID.from_str("{1CB9AD4C-DBFA-4C32-B178-C2F568A703B2}")
+    _IID_IAudioRenderClient = _GUID.from_str("{F294ACFC-3146-4483-A7BF-ADDCA7C260E2}")
+    _AUDCLNT_SHAREMODE_SHARED = 0
+    _AUDCLNT_BUFFERFLAGS_SILENT = 0x2
     _MEDIATYPE_Audio = _GUID.from_str("{73647561-0000-0010-8000-00AA00389B71}")
     _MEDIASUBTYPE_PCM = _GUID.from_str("{00000001-0000-0010-8000-00AA00389B71}")
     _FORMAT_WaveFormatEx = _GUID.from_str("{05589F81-C356-11CE-BF01-00AA0055595A}")
@@ -341,6 +345,176 @@ if _IS_WIN:
         pv = _PROPVARIANT(vt=_VT_BOOL, val=_VARIANT_TRUE if enabled else _VARIANT_FALSE)
         return int(set_value(ps_ptr, ctypes.byref(pk), ctypes.byref(pv)))
 
+    class _WasapiSilentRenderKeepalive:
+        """Keep the Windows default render endpoint's WASAPI loopback clock ticking with silent frames.
+
+        Without an active render stream on the speaker/headphone endpoint, Windows WASAPI loopback
+        delivers zero packets when no video/music is playing, causing `CWMAudioAEC::ProcessOutput`
+        in Source Mode to return `S_FALSE` (0 bytes) and silence the microphone completely.
+        """
+
+        def __init__(self) -> None:
+            self._client: ctypes.c_void_p | None = None
+            self._render: ctypes.c_void_p | None = None
+            self._buf_frames: int = 0
+            self._fn_padding = None
+            self._fn_getbuf = None
+            self._fn_relbuf = None
+
+        def start(self) -> bool:
+            self.close()
+            enum = ctypes.c_void_p()
+            dev = ctypes.c_void_p()
+            client = ctypes.c_void_p()
+            render = ctypes.c_void_p()
+            mix_fmt = ctypes.c_void_p()
+            try:
+                hr = _ole32.CoCreateInstance(
+                    ctypes.byref(_CLSID_MMDeviceEnumerator),
+                    None,
+                    _CLSCTX_ALL,
+                    ctypes.byref(_IID_IMMDeviceEnumerator),
+                    ctypes.byref(enum),
+                )
+                if hr != 0 or not enum.value:
+                    return False
+
+                evt = _vtable(enum)
+                get_default = ctypes.WINFUNCTYPE(
+                    ctypes.c_long, ctypes.c_void_p, wintypes.UINT, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p)
+                )(evt[4])
+                for role in (_E_MULTIMEDIA, _E_CONSOLE):
+                    hr = get_default(enum, _E_RENDER, role, ctypes.byref(dev))
+                    if hr == 0 and dev.value:
+                        break
+                if not dev.value:
+                    return False
+
+                dvt = _vtable(dev)
+                activate = ctypes.WINFUNCTYPE(
+                    ctypes.c_long,
+                    ctypes.c_void_p,
+                    ctypes.POINTER(_GUID),
+                    wintypes.DWORD,
+                    ctypes.c_void_p,
+                    ctypes.POINTER(ctypes.c_void_p),
+                )(dvt[3])
+                hr = activate(dev, ctypes.byref(_IID_IAudioClient), _CLSCTX_ALL, None, ctypes.byref(client))
+                if hr != 0 or not client.value:
+                    return False
+
+                cvt = _vtable(client)
+                fn_init = ctypes.WINFUNCTYPE(
+                    ctypes.c_long,
+                    ctypes.c_void_p,
+                    wintypes.UINT,
+                    wintypes.DWORD,
+                    ctypes.c_int64,
+                    ctypes.c_int64,
+                    ctypes.c_void_p,
+                    ctypes.c_void_p,
+                )(cvt[3])
+                fn_bufsize = ctypes.WINFUNCTYPE(
+                    ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(wintypes.UINT)
+                )(cvt[4])
+                fn_padding = ctypes.WINFUNCTYPE(
+                    ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(wintypes.UINT)
+                )(cvt[6])
+                fn_mixfmt = ctypes.WINFUNCTYPE(
+                    ctypes.c_long, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p)
+                )(cvt[8])
+                fn_start = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(cvt[10])
+                fn_getsvc = ctypes.WINFUNCTYPE(
+                    ctypes.c_long,
+                    ctypes.c_void_p,
+                    ctypes.POINTER(_GUID),
+                    ctypes.POINTER(ctypes.c_void_p),
+                )(cvt[14])
+
+                hr = fn_mixfmt(client, ctypes.byref(mix_fmt))
+                if hr != 0 or not mix_fmt.value:
+                    return False
+
+                # 200ms shared-mode render buffer
+                hr = fn_init(client, _AUDCLNT_SHAREMODE_SHARED, 0, 2_000_000, 0, mix_fmt, None)
+                if hr != 0:
+                    return False
+
+                buf_frames = wintypes.UINT(0)
+                if fn_bufsize(client, ctypes.byref(buf_frames)) != 0 or buf_frames.value == 0:
+                    return False
+
+                hr = fn_getsvc(client, ctypes.byref(_IID_IAudioRenderClient), ctypes.byref(render))
+                if hr != 0 or not render.value:
+                    return False
+
+                rvt = _vtable(render)
+                fn_getbuf = ctypes.WINFUNCTYPE(
+                    ctypes.c_long, ctypes.c_void_p, wintypes.UINT, ctypes.POINTER(ctypes.c_void_p)
+                )(rvt[3])
+                fn_relbuf = ctypes.WINFUNCTYPE(
+                    ctypes.c_long, ctypes.c_void_p, wintypes.UINT, wintypes.DWORD
+                )(rvt[4])
+
+                data_ptr = ctypes.c_void_p()
+                if fn_getbuf(render, buf_frames.value, ctypes.byref(data_ptr)) == 0:
+                    fn_relbuf(render, buf_frames.value, _AUDCLNT_BUFFERFLAGS_SILENT)
+
+                if fn_start(client) != 0:
+                    return False
+
+                self._client = client
+                self._render = render
+                self._buf_frames = int(buf_frames.value)
+                self._fn_padding = fn_padding
+                self._fn_getbuf = fn_getbuf
+                self._fn_relbuf = fn_relbuf
+                client = ctypes.c_void_p()
+                render = ctypes.c_void_p()
+                return True
+            except Exception:
+                return False
+            finally:
+                if mix_fmt.value:
+                    _ole32.CoTaskMemFree(mix_fmt)
+                _com_release(render)
+                _com_release(client)
+                _com_release(dev)
+                _com_release(enum)
+
+        def pump(self) -> None:
+            if not self._client or not self._render or self._buf_frames <= 0:
+                return
+            try:
+                pad = wintypes.UINT(0)
+                if self._fn_padding(self._client, ctypes.byref(pad)) != 0:
+                    return
+                avail = self._buf_frames - int(pad.value)
+                if avail <= 0:
+                    return
+                data_ptr = ctypes.c_void_p()
+                if self._fn_getbuf(self._render, avail, ctypes.byref(data_ptr)) == 0:
+                    self._fn_relbuf(self._render, avail, _AUDCLNT_BUFFERFLAGS_SILENT)
+            except Exception:
+                pass
+
+        def close(self) -> None:
+            if self._client and self._client.value:
+                try:
+                    cvt = _vtable(self._client)
+                    fn_stop = ctypes.WINFUNCTYPE(ctypes.c_long, ctypes.c_void_p)(cvt[11])
+                    fn_stop(self._client)
+                except Exception:
+                    pass
+            _com_release(self._render)
+            _com_release(self._client)
+            self._render = None
+            self._client = None
+            self._buf_frames = 0
+            self._fn_padding = None
+            self._fn_getbuf = None
+            self._fn_relbuf = None
+
 
 def resample_pcm16_mono(pcm16_bytes: bytes, src_rate: int, dst_rate: int) -> bytes:
     """Linearly resample mono int16 PCM bytes when `dst_rate != src_rate`."""
@@ -402,11 +576,11 @@ def is_windows_system_aec_available() -> bool:
 class WindowsAecConfig:
     sample_rate: int = 16000
     chunk_ms: int = 40
-    echo_length_ms: int = 512  # 128 | 256 | 512 | 1024; 512ms covers TRRS crosstalk + speakers + BT
-    noise_suppression: bool = True
+    echo_length_ms: int = 256  # 128 | 256 | 512 | 1024; 256ms converges fast & cleanly cancels speaker/video echo
+    noise_suppression: bool = False  # Off: do NOT over-filter microphone speech; only cancel system playback echo
     agc: bool = False  # Keep False so silent gaps never pump up residual video audio
-    aes_level: int = 2  # 0..2; 2 = strong residual echo suppression
-    center_clip: bool = True
+    aes_level: int = 1  # 0..2; 1 = gentle playback-only residual echo suppression without crushing quiet speech
+    center_clip: bool = False  # Off: prevents chopping quiet human voice onset & soft consonants
     device_poll_interval_s: float = 2.0
 
 
@@ -551,10 +725,13 @@ class WindowsSystemAecCapture:
     def _run_thread(self) -> None:
         hr_ci = _ole32.CoInitializeEx(None, _COINIT_MULTITHREADED)
         dmo: ctypes.c_void_p | None = None
+        keepalive = _WasapiSilentRenderKeepalive()
         try:
+            # Start silent WASAPI render stream BEFORE creating DMO so loopback clock ticks
+            # even when no video/music is playing on Windows.
+            keepalive.start()
             dmo, dev_pair = self._create_source_dmo()
             self._active_devices = dev_pair
-            self._ready_ev.set()
 
             vt = _vtable(dmo)
             proc_out = ctypes.WINFUNCTYPE(
@@ -569,13 +746,20 @@ class WindowsSystemAecCapture:
             mb = _ComMediaBuffer(self.NATIVE_RATE * 2)  # 1s scratch buffer
             chunk_bytes = max(320, int(self.NATIVE_RATE * max(10, self.cfg.chunk_ms) / 1000) * 2)
             pending = bytearray()
-            last_data_at = time.monotonic()
-            last_dev_poll = last_data_at
+            start_monotonic = time.monotonic()
+            last_data_at = start_monotonic
+            last_dev_poll = start_monotonic
+            last_keepalive_pump = start_monotonic
+            got_first_chunk = False
             target_sr = int(self.cfg.sample_rate)
 
             while not self._stop_ev.is_set():
                 got_any = False
                 need_reinit = False
+                now = time.monotonic()
+                if now - last_keepalive_pump >= 0.04:
+                    keepalive.pump()
+                    last_keepalive_pump = now
 
                 while not self._stop_ev.is_set():
                     mb.length = 0
@@ -597,6 +781,9 @@ class WindowsSystemAecCapture:
                                 if target_sr != self.NATIVE_RATE
                                 else raw
                             )
+                            if not got_first_chunk:
+                                got_first_chunk = True
+                                self._ready_ev.set()
                             cb = self._on_chunk
                             if cb is not None:
                                 try:
@@ -607,6 +794,12 @@ class WindowsSystemAecCapture:
                         break
 
                 now = time.monotonic()
+                # Fail fast during startup if no real audio frames arrive so caller can fall back cleanly.
+                if not got_first_chunk and (now - start_monotonic > 2.2):
+                    self._init_error = "Windows AEC 未收到麦克风音频帧（将自动回退浏览器采集）"
+                    self._ready_ev.set()
+                    break
+
                 # Detect default playback/mic device switch (e.g. headphones <-> monitor speakers)
                 if not need_reinit and (now - last_dev_poll >= self.cfg.device_poll_interval_s):
                     last_dev_poll = now
@@ -618,17 +811,19 @@ class WindowsSystemAecCapture:
                         pass
 
                 # Recover if device stalled (e.g. USB audio sleep/reset)
-                if not need_reinit and (now - last_data_at > 2.0):
+                if not need_reinit and got_first_chunk and (now - last_data_at > 2.0):
                     need_reinit = True
 
                 if need_reinit and not self._stop_ev.is_set():
                     self._release_dmo(dmo)
                     dmo = None
+                    keepalive.close()
                     pending.clear()
                     time.sleep(0.15)
                     if self._stop_ev.is_set():
                         break
                     try:
+                        keepalive.start()
                         dmo, dev_pair = self._create_source_dmo()
                         self._active_devices = dev_pair
                         vt = _vtable(dmo)
@@ -642,6 +837,7 @@ class WindowsSystemAecCapture:
                         )(vt[22])
                         last_data_at = time.monotonic()
                         last_dev_poll = last_data_at
+                        last_keepalive_pump = last_data_at
                     except Exception:
                         time.sleep(0.4)
                     continue
@@ -653,6 +849,7 @@ class WindowsSystemAecCapture:
             self._ready_ev.set()
         finally:
             self._release_dmo(dmo)
+            keepalive.close()
             if hr_ci in (0, 1):
                 _ole32.CoUninitialize()
 
@@ -797,7 +994,7 @@ async def iter_windows_system_aec_pcm16(
     *,
     sample_rate: int = 16000,
     chunk_ms: int = 40,
-    echo_length_ms: int = 512,
+    echo_length_ms: int = 256,
 ) -> AsyncIterator[bytes]:
     """Async iterator yielding Windows system-wide echo-cancelled mono PCM16 audio chunks."""
     loop = asyncio.get_running_loop()

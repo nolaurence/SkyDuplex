@@ -128,18 +128,24 @@ def test_windows_aec_cancels_video_echo_and_preserves_human_voice() -> None:
     spk_pcm = np.clip(video * 32767.0, -32768, 32767).astype(np.int16).tobytes()
     mic_pcm = np.clip(mic * 32767.0, -32768, 32767).astype(np.int16).tobytes()
 
-    proc = WindowsAecFilterProcessor(WindowsAecConfig(echo_length_ms=512, agc=False, aes_level=2))
+    # Default config disables mic noise suppression & center clipping so human voice stays natural
+    # while still cancelling playing video audio via WASAPI loopback reference.
+    cfg = WindowsAecConfig()
+    assert cfg.noise_suppression is False
+    assert cfg.center_clip is False
+    assert cfg.agc is False
+    proc = WindowsAecFilterProcessor(cfg)
     out_bytes = proc.process(mic_pcm, spk_pcm)
     out = np.frombuffer(out_bytes, dtype=np.int16).astype(np.float64) / 32768.0
     assert out.size >= sr * 2.5
 
-    # Video-only region (1.0s..2.0s after convergence): expect >30 dB echo reduction
+    # Video-only region (1.0s..2.0s after convergence): expect >25 dB echo reduction
     erle_db = _rms_db(mic[sr : 2 * sr]) - _rms_db(out[sr : 2 * sr])
-    assert erle_db > 30.0, f"Expected >30 dB video echo cancellation, got {erle_db:.1f} dB"
+    assert erle_db > 25.0, f"Expected >25 dB video echo cancellation, got {erle_db:.1f} dB"
 
     # Double-talk region (2.0s..3.0s): human speech must remain clearly audible
     human_out_db = _rms_db(out[2 * sr :])
-    assert human_out_db > -25.0, f"Human speech attenuated too much during double-talk: {human_out_db:.1f} dB"
+    assert human_out_db > -20.0, f"Human speech attenuated too much during double-talk: {human_out_db:.1f} dB"
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows Voice Capture DSP only runs on Windows")
