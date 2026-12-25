@@ -1,7 +1,7 @@
 {
   "name": "skyduplex-electron",
   "productName": "SkyDuplex",
-  "version": "0.3.0",
+  "version": "0.0.1",
   "private": true,
   "description": "全双工桌面 Computer-Use Agent（MiniSkydive 样式组件 + MiniCPM-o 5.5 实时协议 + Python Sidecar）",
   "main": "dist/main/main/index.js",

@@ -271,7 +271,7 @@ class AgyAcpManager:
                 "initialize",
                 {
                     "protocolVersion": 1,
-                    "clientInfo": {"name": "MiniSkydive", "version": "0.3.0"},
+                    "clientInfo": {"name": "SkyDuplex", "version": "0.0.1"},
                     "clientCapabilities": {},
                 },
                 timeout_s=12.0,
