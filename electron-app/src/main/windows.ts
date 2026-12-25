@@ -143,7 +143,7 @@ export class WindowManager {
       height: 660,
       minWidth: 760,
       minHeight: 540,
-      title: "MiniSkydive 设置",
+      title: "SkyDuplex 设置",
       autoHideMenuBar: true,
       backgroundColor: surfaceBgColor(),
       ...(isWin

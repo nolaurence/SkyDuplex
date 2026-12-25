@@ -52,6 +52,8 @@ function startStaticRendererServer(distDir: string): Promise<{ server: http.Serv
   });
 }
 
+app.setName("SkyDuplex");
+
 function settingsFilePath(): string {
   return path.join(app.getPath("userData"), "settings.json");
 }
@@ -59,6 +61,14 @@ function settingsFilePath(): string {
 function loadSettings(): AppSettings {
   try {
     const fp = settingsFilePath();
+    if (!fs.existsSync(fp)) {
+      // 从旧版 MiniSkydive 配置目录自动迁移已保存的 API Key 与配置
+      const legacyFp = path.join(path.dirname(app.getPath("userData")), "MiniSkydive", "settings.json");
+      if (fs.existsSync(legacyFp)) {
+        fs.mkdirSync(path.dirname(fp), { recursive: true });
+        fs.copyFileSync(legacyFp, fp);
+      }
+    }
     if (fs.existsSync(fp)) {
       const parsed = JSON.parse(fs.readFileSync(fp, "utf-8")) as Partial<AppSettings>;
       const merged = { ...DEFAULT_APP_SETTINGS, ...parsed };

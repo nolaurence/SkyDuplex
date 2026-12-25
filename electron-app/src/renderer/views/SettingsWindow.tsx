@@ -667,7 +667,7 @@ function SettingsWindowInner({ isDark }: { isDark: boolean }) {
           <Flex align="center" gap={10} className="drag-region" style={{ padding: "2px 16px 14px 16px" }}>
             <MSStatusOrb size={24} />
             <div style={{ minWidth: 0 }}>
-              <div style={{ fontSize: 14, fontWeight: 600, lineHeight: 1.25 }}>MiniSkydive</div>
+              <div style={{ fontSize: 14, fontWeight: 600, lineHeight: 1.25 }}>SkyDuplex</div>
               <Text type="secondary" style={{ fontSize: 11.5 }}>
                 全双工桌面智能体
               </Text>
@@ -955,7 +955,7 @@ function SettingsWindowInner({ isDark }: { isDark: boolean }) {
             {/* ==================== TAB 2: 执行大脑 (VLM / ACP) ==================== */}
             {tab === "antigravity" && (
               <>
-                <Card variant="outlined" title="System 2 后台执行大脑（MiniSkydive 视觉操盘）">
+                <Card variant="outlined" title="System 2 后台执行大脑（视觉操盘）">
                   <Form layout="vertical" requiredMark={false}>
                     <Flex justify="space-between" align="center" wrap="wrap" gap={12} style={{ marginBottom: 16 }}>
                       <div>
@@ -1117,7 +1117,7 @@ function SettingsWindowInner({ isDark }: { isDark: boolean }) {
                       className="ms-mono"
                       value={modelsDirInput}
                       onChange={(e) => setModelsDirInput(e.target.value)}
-                      placeholder="例如 ~/models/MiniSkydive"
+                      placeholder="例如 ~/models/SkyDuplex"
                     />
                     <Button icon={<FolderOutlined />} onClick={() => void handleBrowseModelsDir()}>
                       浏览
@@ -1600,7 +1600,7 @@ function SettingsWindowInner({ isDark }: { isDark: boolean }) {
                     <div>
                       <div style={{ fontWeight: 500 }}>显示透明覆盖层虚拟 AI 光标与字幕</div>
                       <Text type="secondary" style={{ fontSize: 12 }}>
-                        执行点击/输入时以 MiniSkydive 靛蓝指针和底部胶囊提示进度
+                        执行点击/输入时以 SkyDuplex 靛蓝指针和底部胶囊提示进度
                       </Text>
                     </div>
                     <Switch

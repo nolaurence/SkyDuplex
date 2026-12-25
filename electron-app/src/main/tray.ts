@@ -26,7 +26,7 @@ function createTrayIcon(): Electron.NativeImage {
 
 export function setupTray(actions: TrayActions): Tray {
   const tray = new Tray(createTrayIcon());
-  tray.setToolTip("MiniSkydive — 全双工桌面语音助手");
+  tray.setToolTip("SkyDuplex — 全双工桌面语音助手");
 
   const menu = Menu.buildFromTemplate([
     { label: "显示 / 隐藏悬浮控制条", click: actions.onToggleBar },
@@ -35,7 +35,7 @@ export function setupTray(actions: TrayActions): Tray {
     { label: "立即急停当前任务 (Ctrl+Shift+Esc)", click: actions.onEmergencyAbort },
     { label: "重启 Python 引擎 (Sidecar)", click: actions.onRestartSidecar },
     { type: "separator" },
-    { label: "退出 MiniSkydive", click: actions.onQuit },
+    { label: "退出 SkyDuplex", click: actions.onQuit },
   ]);
 
   tray.setContextMenu(menu);

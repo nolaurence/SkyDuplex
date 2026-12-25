@@ -378,7 +378,7 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
             placeholder={
               phase.busy
                 ? "执行中：输入纠偏指令，或直接开口..."
-                : "向 MiniSkydive 提问，或直接开口说话..."
+                : "向 SkyDuplex 提问，或直接开口说话..."
             }
           />
 

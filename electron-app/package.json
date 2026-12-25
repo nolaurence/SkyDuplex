@@ -1,6 +1,6 @@
 {
-  "name": "miniskydive-electron",
-  "productName": "MiniSkydive",
+  "name": "skyduplex-electron",
+  "productName": "SkyDuplex",
   "version": "0.3.0",
   "private": true,
   "description": "全双工桌面 Computer-Use Agent（MiniSkydive 样式组件 + MiniCPM-o 5.5 实时协议 + Python Sidecar）",
@@ -15,8 +15,8 @@
     "dist:nsis": "npm run build && electron-builder --win nsis --x64 --publish never"
   },
   "build": {
-    "appId": "com.miniskydive.desktop",
-    "productName": "MiniSkydive",
+    "appId": "com.skyduplex.desktop",
+    "productName": "SkyDuplex",
     "asar": true,
     "npmRebuild": false,
     "directories": {
@@ -64,7 +64,7 @@
       "allowToChangeInstallationDirectory": true,
       "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
-      "shortcutName": "MiniSkydive",
+      "shortcutName": "SkyDuplex",
       "installerIcon": "build/icon.ico",
       "uninstallerIcon": "build/icon.ico",
       "installerHeaderIcon": "build/icon.ico",
@@ -74,7 +74,7 @@
       ],
       "language": "2052",
       "unicode": true,
-      "artifactName": "MiniSkydive-Setup-${version}-x64.exe"
+      "artifactName": "SkyDuplex-Setup-${version}-x64.exe"
     }
   },
   "dependencies": {
