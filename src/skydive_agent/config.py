@@ -71,7 +71,7 @@ class LLMConfig:
     fallback_api_key_value: str = ""
     timeout_s: float = 60.0
     action_max_tokens: int = 768
-    reflect_max_tokens: int = 6144
+    reflect_max_tokens: int = 2048
     reflect_reasoning_effort: str = "low"
     reflect_effort_int: int | None = 25
 
@@ -160,7 +160,7 @@ class AgentConfig:
     max_steps_per_task: int = 36
     fast_burst_max_steps: int = 12  # Fast closed-loop steps before escalating to slow planner/verifier
     reflect_mode: str = "smart"  # "smart" (verify GUI tasks) | "always" | "turbo" (skip slow on clean fast `done`)
-    coord_space: str = "pixel"  # "pixel" (native WxH screenshot pixels) | "normalized" (0..1000)
+    coord_space: str = "1000"  # "1000" / "normalized" (0..1000) | "pixel" (native WxH screenshot pixels)
     device_target: str = "auto"  # "auto" (macos/windows/linux host) | "macos" | "windows" | "linux" | "android" ("phone")
     adb_serial: str = ""  # Optional Android ADB device serial (e.g. "emulator-5554" or "192.168.1.20:5555")
     adb_path: str = "adb"
@@ -188,7 +188,11 @@ class AgentConfig:
     # Slow-model memory recall & controlled bash tool loop
     allow_slow_bash: bool = True
     slow_bash_timeout_s: float = 30.0
-    slow_max_tool_rounds: int = 12
+    slow_max_tool_rounds: int = 5
+    # Lightweight cross-platform AX Tree / UIA hybrid perception
+    ui_tree_enabled: bool = True
+    ui_tree_max_nodes: int = 80
+    ui_tree_timeout_ms: int = 150
     # Windows DPI & Sidecar safety/frame stream defaults
     dpi_mode: str = "per_monitor_v2"
     safety_confirm_enabled: bool = True
@@ -314,6 +318,12 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.agent.adaptive_settle_ms = v.lower() in {"1", "true", "yes", "on"}
     if v := os.environ.get("SKYDIVE_ANNOTATE_POINTER"):
         cfg.agent.annotate_pointer_marker = v.lower() in {"1", "true", "yes", "on"}
+    if v := os.environ.get("SKYDIVE_COORD_SPACE"):
+        cs_v = v.strip().lower()
+        if cs_v in ("pixel", "1000", "normalized"):
+            cfg.agent.coord_space = cs_v
+    if v := os.environ.get("SKYDIVE_UI_TREE"):
+        cfg.agent.ui_tree_enabled = v.lower() in {"1", "true", "yes", "on"}
     if v := (os.environ.get("SKYDIVE_TARGET") or os.environ.get("SKYDIVE_DEVICE_TARGET")):
         cfg.agent.device_target = v.strip().lower()
     if v := (os.environ.get("SKYDIVE_ADB_SERIAL") or os.environ.get("ANDROID_SERIAL")):

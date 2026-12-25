@@ -193,7 +193,7 @@ class SidecarSession:
     def is_task_preapproved(self, task_id: str | None) -> bool:
         return bool(task_id and task_id in self._preapproved_tasks)
 
-    def _macos_screen_permission_error(self) -> str | None:
+    def _macos_permission_error(self) -> str | None:
         if sys.platform != "darwin":
             return None
         if self.runtime.cfg.agent.dry_run or callable(self._frame_capturer):
@@ -201,12 +201,22 @@ class SidecarSession:
         if normalize_device_target(self.runtime.cfg.agent.device_target) != "macos":
             return None
         perms = check_macos_permissions()
-        if perms.get("quartz_available") and not perms.get("screen_recording"):
-            return (
-                "缺少 macOS 屏幕录制权限（截屏为空白灰屏）。"
-                "请在 系统设置 → 隐私与安全性 → 屏幕录制 中勾选当前终端/Electron，然后完全重启终端。"
-            )
-        return None
+        if not perms.get("quartz_available"):
+            return None
+        missing: list[str] = []
+        if not perms.get("screen_recording"):
+            missing.append("屏幕录制（无法读取屏幕内容）")
+        if not perms.get("accessibility"):
+            missing.append("辅助功能（无法执行鼠标点击与键盘输入）")
+        if not missing:
+            return None
+        return (
+            f"缺少 macOS 系统权限：{'、'.join(missing)}。"
+            "请打开设置页「系统权限」或在 系统设置 → 隐私与安全性 中勾选 SkyDuplex / 当前终端，然后完全重启应用。"
+        )
+
+    def _macos_screen_permission_error(self) -> str | None:
+        return self._macos_permission_error()
 
     def _schedule_llm_warmup(self) -> None:
         """Pre-warm TLS connection pool and `/models` context-window probe in background."""
@@ -444,8 +454,9 @@ class SidecarSession:
                 await self.push_status("idle", "快路径未匹配，已回退空闲", task_id=None)
                 return
 
-            # Fail fast on macOS when Screen Recording permission is missing (avoids 30s blank-screen VLM loops)
-            perm_err = self._macos_screen_permission_error()
+            # Fail fast on macOS when Screen Recording or Accessibility permission is missing
+            # (avoids blank-screen VLM loops and 12-round reflection loops on click failure)
+            perm_err = self._macos_permission_error()
             if perm_err:
                 print(f"[PERMISSION] {perm_err}", flush=True)
                 await self.push_task_event(task_id, "failed", perm_err)
@@ -576,6 +587,14 @@ class SidecarSession:
                         adb_path=cfg_agent.adb_path,
                     )
                 )
+        if isinstance(msg.get("coordSpace"), str) and msg["coordSpace"].strip():
+            cs = msg["coordSpace"].strip().lower()
+            if cs in ("pixel", "1000", "normalized"):
+                cfg_agent.coord_space = cs
+                self.base_runtime.cfg.agent.coord_space = cs
+                if hasattr(self._guarded_executor.inner, "coord_space"):
+                    self._guarded_executor.inner.coord_space = cs  # type: ignore[attr-defined]
+                self.runtime.sync_target_prompt()
         if isinstance(msg.get("frameFps"), (int, float)):
             self._frame_fps = max(0.2, min(4.0, float(msg["frameFps"])))
         if isinstance(msg.get("frameStreamEnabled"), bool):
@@ -662,7 +681,7 @@ class SidecarSession:
             unsub_models = (q, model_task)
 
         try:
-            perm_err = self._macos_screen_permission_error()
+            perm_err = self._macos_permission_error()
             if perm_err:
                 print(f"[PERMISSION] {perm_err}", flush=True)
                 await self.push_status("error", perm_err, task_id=None)

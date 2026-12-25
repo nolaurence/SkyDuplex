@@ -17,7 +17,7 @@ model = "your-vision-model"
 api_key_env = "SKYDIVE_API_TOKEN"
 timeout_s = 60.0
 action_max_tokens = 768
-reflect_max_tokens = 6144
+reflect_max_tokens = 2048
 reflect_reasoning_effort = "low"
 
 [context]
@@ -62,7 +62,7 @@ language = ""
 max_steps_per_task = 36
 fast_burst_max_steps = 12
 reflect_mode = "turbo"  # "turbo" (skip slow verify on clean fast `done`) | "smart" | "always"
-coord_space = "pixel"
+coord_space = "1000"  # "1000" (normalized 0..1000, default) | "pixel" (native WxH screenshot pixels)
 dry_run = false
 post_action_settle_ms = 180
 post_action_fresh_timeout_ms = 400
@@ -84,4 +84,8 @@ early_action_max_per_utterance = 5
 # Slow-model memory interval recall & controlled bash tool
 allow_slow_bash = true
 slow_bash_timeout_s = 30.0
-slow_max_tool_rounds = 12
+slow_max_tool_rounds = 5
+# Lightweight cross-platform AX Tree / UIA hybrid perception (best-effort, silent fallback to screenshot)
+ui_tree_enabled = true
+ui_tree_max_nodes = 80
+ui_tree_timeout_ms = 150

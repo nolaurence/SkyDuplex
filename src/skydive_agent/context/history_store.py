@@ -392,18 +392,25 @@ class HistoryStore:
         *,
         elapsed_ms: float,
         reasoning_preview: str = "",
+        reasoning_tokens: int | None = None,
+        usage: dict[str, Any] | None = None,
     ) -> None:
         payload = json.dumps(decision.model_dump(), ensure_ascii=False)
-        self._append_line(f"[{format_ts()}] [LOW_THINK_REFLECT step={step} {elapsed_ms:.1f}ms] {payload}")
+        rtok_str = f" reasoning_tokens={reasoning_tokens}" if reasoning_tokens is not None else ""
+        self._append_line(f"[{format_ts()}] [LOW_THINK_REFLECT step={step} {elapsed_ms:.1f}ms{rtok_str}] {payload}")
         if reasoning_preview:
             compact = reasoning_preview.replace("\n", " ").strip()[:240]
             self._append_line(f"  - low_think_summary: {compact}")
-        self._append_event(
-            "reflection",
-            step=step,
-            elapsed_ms=round(elapsed_ms, 1),
-            decision=decision.model_dump(),
-        )
+        ev_fields: dict[str, Any] = {
+            "step": step,
+            "elapsed_ms": round(elapsed_ms, 1),
+            "decision": decision.model_dump(),
+        }
+        if reasoning_tokens is not None:
+            ev_fields["reasoning_tokens"] = int(reasoning_tokens)
+        if usage:
+            ev_fields["usage"] = usage
+        self._append_event("reflection", **ev_fields)
 
     def log_eviction(self, dropped: int, kept: int, est_tokens: int) -> None:
         self._append_line(

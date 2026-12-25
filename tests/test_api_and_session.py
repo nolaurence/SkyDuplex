@@ -471,6 +471,7 @@ def test_skydive_session_text_and_live_vad_asr_roundtrip(tmp_path):
     llm = StubDualModeLLM()
     asr = MockASR("Click center and type test")
     cfg = AppConfig(vad=VADConfig(backend="energy", start_ms=60, hangover_ms=150, speech_dbfs=-30.0))
+    cfg.agent.coord_space = "pixel"
     cfg.context.runs_dir = str(tmp_path)
     rt = SkyDiveRuntime(cfg, llm=llm, asr=asr, history=HistoryStore(tmp_path, session_id="ff-base"))
     app = create_app(runtime=rt)

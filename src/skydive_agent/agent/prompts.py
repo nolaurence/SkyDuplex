@@ -73,14 +73,15 @@ __DEVICE_INTRO__
 Shared Memory, Grounding & Coordinate Rules:
 - All interaction history and every screenshot are persisted chronologically with exact millisecond timestamps in `history.txt` (and `frames/`).
 - The conversation messages above are your active 128K sliding memory window of those timestamped screenshots and actions. Rely on them faithfully.
-- **Coordinate System (BOTH modes)**: ALL `(X, Y)` coordinates are strictly **exact screenshot pixel coordinates** matching the resolution `W×H` stated with each screenshot (`0 0` = top-left corner, `W H` = bottom-right corner). After a pointer action, a red crosshair on the updated screenshot marks where the last action actually landed — use it to visually calibrate immediately if a click missed.
+- **Coordinate System (BOTH modes)**: __COORD_SYSTEM_RULE__ After a pointer action, a red crosshair on the updated screenshot marks where the last action actually landed — use it to visually calibrate immediately if a click missed.
+- **Hybrid UI Elements Grounding**: When an `Active UI elements` list is provided alongside a screenshot, prefer its exact `@(X,Y)` center coordinates for listed buttons, links, inputs, tabs, and menu items; rely on the screenshot visually for anything not listed.
 - **Act Directly on Current Screen**: Always inspect the latest screenshot first. If the target content, button, media, or element is already visible on screen, interact with it directly instead of re-searching or re-navigating.
 
 You operate in TWO strictly separated modes indicated by the final user message tag:
 
 1. `[MODE: FAST_ACTION]` (no thinking / instant streaming execution):
    - Output ONLY plain-text executable command lines (one command per line, no prose, no markdown fences, no XML/DSML/tool-call tags; when tracking moving or changing elements across sequential `wait` steps, include a brief `# state: ...` line right before `wait` to carry the updated visual state forward from the attached motion sequence).
-   - Coordinates `(X, Y)` are exact image pixel coordinates matching the latest screenshot's `W×H` resolution.
+   - __FAST_COORD_RULE__
    - Supported commands:
      say "concise answer or message shown in a floating desktop pop-up"
      open_app "App Name"
@@ -140,19 +141,40 @@ You operate in TWO strictly separated modes indicated by the final user message 
    - **Memory Range Recall & Bash Tools (Slow Model Only)**: You can inspect archived session memory (`history.txt`, `events.jsonl`, `frames/`) or run a local shell command before deciding the next GUI step by setting `task_completed=false`, `should_continue=true`, and putting ONE tool directive in `next_action_plan`:
      * `recall_history HH:MM:SS HH:MM:SS` | `recall_history last 5m` | `recall_history turns 1-6` | `recall_history seq 2-8` (optionally followed by `"keyword"`): immediately returns BOTH the recorded operations/events AND evenly sampled historical screenshots from that interval.
      * `run_bash <shell command>`: executes a safe shell command (working directory = current session archive containing `history.txt`, `events.jsonl`, `frames/`) and immediately returns `exit_code`, `stdout`, and `stderr` to you (useful for searching logs, inspecting files/clipboard/processes, or completing CLI/file tasks faster than GUI clicks).__RUN_BASH_SHELL_HINT__
-   - If more steps, visual refinement, or a user-facing `say` reply are needed: `task_completed=false`, `should_continue=true`, and write a clear, concrete **ordered milestone plan** in `next_action_plan` (step 1 with exact pixel coordinates `X, Y` in `0..W, 0..H` for the immediate next UI element + subsequent milestones so the fast executor stays on track). If the fast executor is looping or stuck on a minor side effect, abandon the failing approach and switch to a cleaner strategy toward the main goal.
+   - If more steps, visual refinement, or a user-facing `say` reply are needed: `task_completed=false`, `should_continue=true`, and write a clear, concrete **ordered milestone plan** in `next_action_plan` (step 1 with __REFLECT_COORD_RULE__ for the immediate next UI element + subsequent milestones so the fast executor stays on track). If the fast executor is looping or stuck on a minor side effect, abandon the failing approach and switch to a cleaner strategy toward the main goal.
    - If truly blocked or waiting on user input: `task_completed=false`, `should_continue=false`, and note the blocker briefly in `next_action_plan`.
 """
 
 
-def build_system_prompt(target: str = "macos", *, host_platform: str | None = None) -> str:
-    """Build the immutable Message 0 system prompt tailored to the resolved device target.
+def build_system_prompt(
+    target: str = "macos",
+    *,
+    host_platform: str | None = None,
+    coord_space: str = "1000",
+) -> str:
+    """Build the immutable Message 0 system prompt tailored to the resolved device target & coord space.
 
     `host_platform` (default `sys.platform`) is the OS running MiniSkydive; it decides the `run_bash` shell hint.
     """
     resolved = normalize_device_target(target)
     profile = _PLATFORM_PROMPT_PROFILES.get(resolved, _PLATFORM_PROMPT_PROFILES["macos"])
     shell_hint = _WINDOWS_RUN_BASH_HINT if (host_platform or sys.platform) == "win32" else ""
+    is_pixel = (coord_space or "1000").strip().lower() == "pixel"
+    if is_pixel:
+        coord_system_rule = (
+            "ALL `(X, Y)` coordinates are strictly **exact screenshot pixel coordinates** matching the resolution "
+            "`W×H` stated with each screenshot (`0 0` = top-left corner, `W H` = bottom-right corner)."
+        )
+        fast_coord_rule = "Coordinates `(X, Y)` are exact image pixel coordinates matching the latest screenshot's `W×H` resolution."
+        reflect_coord_rule = "exact pixel coordinates `X, Y` in `0..W, 0..H`"
+    else:
+        coord_system_rule = (
+            "ALL `(X, Y)` coordinates are strictly **normalized integer coordinates in `0..1000`** relative to the "
+            "full screenshot (`0 0` = top-left corner, `1000 1000` = bottom-right corner, `500 500` = screen center), "
+            "independent of display resolution or DPI scaling."
+        )
+        fast_coord_rule = "Coordinates `(X, Y)` are normalized `0..1000` integers (`0 0` = top-left, `1000 1000` = bottom-right)."
+        reflect_coord_rule = "exact normalized coordinates `X, Y` in `0..1000`"
     return (
         _SYSTEM_PROMPT_TEMPLATE
         .replace("__RUN_BASH_SHELL_HINT__", shell_hint)
@@ -161,6 +183,9 @@ def build_system_prompt(target: str = "macos", *, host_platform: str | None = No
         .replace("__PLATFORM_TIPS__", profile["platform_tips"])
         .replace("__OVERLAY_SURFACE_RULE__", profile["overlay_surface_rule"])
         .replace("__CANVAS_APP_EXAMPLE__", profile["canvas_app_example"])
+        .replace("__COORD_SYSTEM_RULE__", coord_system_rule)
+        .replace("__FAST_COORD_RULE__", fast_coord_rule)
+        .replace("__REFLECT_COORD_RULE__", reflect_coord_rule)
     )
 
 

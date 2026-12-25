@@ -29,13 +29,14 @@ from ..actions.executor import (
     normalize_device_target,
 )
 from ..actions.parser import LineActionParser, match_instant_clear, match_instant_partial_prep, parse_action_line
+from ..actions.ui_tree import capture_active_ui_elements_text
 from ..audio.asr import FastASR, make_asr
 from ..audio.vad import StreamingVAD, make_vad
 from ..config import AppConfig
 from ..context.history_store import HistoryStore, parse_recall_directive
 from ..context.memory import SharedKVCacheMemory32K
 from ..llm.antigravity_provider import SwitchableDualModeLLM
-from ..llm.client import DualModeLLM, UnifiedDualModeLLM
+from ..llm.client import DualModeLLM, UnifiedDualModeLLM, extract_reasoning_tokens
 from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
 from .prompts import build_system_prompt
 from .reflector import PostActionReflector
@@ -63,6 +64,7 @@ class SkyDiveRuntime:
         history: HistoryStore | None = None,
         frame_provider: Callable[[int], ScreenFrame] | None = None,
         fresh_frame_provider: Callable[[int], ScreenFrame | Awaitable[ScreenFrame] | None] | None = None,
+        ui_tree_provider: Callable[[ScreenFrame | None], str] | None = None,
     ):
         self.cfg = cfg or AppConfig()
         if history is not None:
@@ -82,10 +84,14 @@ class SkyDiveRuntime:
         self._custom_executor = executor is not None
         self.executor: ActionExecutor = executor or self._build_default_executor()
         self.vad: StreamingVAD = make_vad(self.cfg.vad)
-        self.memory = SharedKVCacheMemory32K(build_system_prompt(self._resolved_target()), self.cfg.context)
+        self.memory = SharedKVCacheMemory32K(
+            build_system_prompt(self._resolved_target(), coord_space=self.cfg.agent.coord_space),
+            self.cfg.context,
+        )
         self.reflector = PostActionReflector(self.llm)
         self._frame_provider = frame_provider
         self._fresh_frame_provider = fresh_frame_provider
+        self._ui_tree_provider = ui_tree_provider
 
         self._latest_frame: ScreenFrame | None = None
         self._initial_frame_recorded: bool = False
@@ -322,8 +328,37 @@ class SkyDiveRuntime:
         return normalize_device_target(self.cfg.agent.device_target)
 
     def sync_target_prompt(self) -> bool:
-        """Keep Message 0 aligned with the active resolved device target."""
-        return self.memory.set_system_prompt(build_system_prompt(self._resolved_target()))
+        """Keep Message 0 aligned with the active resolved device target & coord space."""
+        return self.memory.set_system_prompt(
+            build_system_prompt(self._resolved_target(), coord_space=self.cfg.agent.coord_space)
+        )
+
+    async def _capture_ui_tree_note(self, frame: ScreenFrame | None) -> str:
+        """Capture compact active-window UI elements summary (silently returns '' on fallback)."""
+        if not self.cfg.agent.ui_tree_enabled or frame is None:
+            return ""
+        if self._ui_tree_provider is not None:
+            try:
+                txt = self._ui_tree_provider(frame)
+                return str(txt or "").strip() + "\n" if txt else ""
+            except Exception:
+                return ""
+        if self.cfg.agent.dry_run:
+            return ""
+        target = self._resolved_target()
+        if target not in ("macos", "windows"):
+            return ""
+        try:
+            return await asyncio.to_thread(
+                capture_active_ui_elements_text,
+                target=target,
+                max_nodes=self.cfg.agent.ui_tree_max_nodes,
+                timeout_ms=self.cfg.agent.ui_tree_timeout_ms,
+                coord_space=self.cfg.agent.coord_space,
+                frame=frame,
+            )
+        except Exception:
+            return ""
 
     def _build_default_executor(self) -> ActionExecutor:
         if self.cfg.agent.dry_run:
@@ -1031,9 +1066,12 @@ class SkyDiveRuntime:
                 def _res_note(fr: ScreenFrame | None) -> str:
                     if fr is None:
                         return ""
-                    if self.cfg.agent.coord_space == "pixel":
+                    if (self.cfg.agent.coord_space or "1000").strip().lower() == "pixel":
                         return f"Screenshot resolution: {fr.width}x{fr.height} pixels (X in 0..{fr.width}, Y in 0..{fr.height}).\n"
-                    return "Coordinates: normalized 0..1000.\n"
+                    return (
+                        f"Screenshot resolution: {fr.width}x{fr.height}. "
+                        "Coordinates: normalized 0..1000 (0,0 = top-left; 1000,1000 = bottom-right).\n"
+                    )
 
                 if step == 1 and instant_clear:
                     fast_user_text = f"[MODE: FAST_ACTION]\nUser request ({source}): {goal}"
@@ -1196,6 +1234,10 @@ class SkyDiveRuntime:
                 latest_attached = attach_extra_frames[-1] if attach_extra_frames else attach_frame
                 if latest_attached is not None:
                     self._last_visual_seq_seen = latest_attached.seq
+                    if not (step == 1 and (proactive_watch or early_partial or instant_clear)):
+                        ui_note = await self._capture_ui_tree_note(latest_attached)
+                        if ui_note:
+                            fast_user_text = f"{fast_user_text}\n{ui_note.rstrip()}"
                 post_action_stale_note = ""
                 ephemeral_probe = step == 1 and (proactive_watch or early_partial)
 
@@ -1466,6 +1508,8 @@ class SkyDiveRuntime:
                     or (fast_usage.get("prompt_tokens_details") or {}).get("cached_tokens")
                     or 0
                 )
+                reasoning_tok_raw = extract_reasoning_tokens(fast_usage)
+                reasoning_tok = reasoning_tok_raw if reasoning_tok_raw is not None else (0 if fast_usage else None)
                 step_latency: dict[str, Any] = {
                     "step": step,
                     "ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
@@ -1476,17 +1520,19 @@ class SkyDiveRuntime:
                     "total_step_ms": round((time.perf_counter() - step_t0) * 1000.0, 1),
                     "prompt_tokens": prompt_tok or None,
                     "cached_tokens": cached_tok or None,
+                    "reasoning_tokens": reasoning_tok,
                 }
                 self._last_step_latency = step_latency
                 if not proactive_watch and not early_partial:
                     cache_part = f" cache={cached_tok}/{prompt_tok}" if prompt_tok else ""
+                    reason_part = f" reasoning_tokens={reasoning_tok}" if reasoning_tok is not None else ""
                     ttft_str = f"{step_latency['ttft_ms']:.0f}ms" if step_latency["ttft_ms"] is not None else "-"
                     dec_str = f"{step_latency['decode_ms']:.0f}ms" if step_latency["decode_ms"] is not None else "-"
                     print(
                         f"[LATENCY] step={step} ttft={ttft_str} decode={dec_str} "
                         f"exec={step_latency['exec_ms']:.0f}ms settle={step_latency['settle_ms']:.0f}ms "
                         f"cap={step_latency['capture_ms']:.0f}ms total={step_latency['total_step_ms']:.0f}ms"
-                        f"{cache_part} raw={raw_action_text.splitlines()[0][:64]!r}",
+                        f"{cache_part}{reason_part} raw={raw_action_text.splitlines()[0][:64]!r}",
                         flush=True,
                     )
 
@@ -1703,6 +1749,7 @@ class SkyDiveRuntime:
                 think_recorder = asyncio.create_task(_record_frames_during_think())
                 try:
                     await self._emit("reflection.started", step=step)
+                    reflect_ui_note = await self._capture_ui_tree_note(post_frame)
                     report = await self.reflector.evaluate(
                         goal=goal,
                         step=step,
@@ -1714,6 +1761,8 @@ class SkyDiveRuntime:
                         frame_warning=post_action_stale_note,
                         history_bounds=self.history.time_bounds(),
                         session_index=self.history.session_index(),
+                        coord_space=self.cfg.agent.coord_space,
+                        ui_elements_note=reflect_ui_note,
                     )
                     burst_action_results = []
                     burst_steps = 0
@@ -1726,11 +1775,21 @@ class SkyDiveRuntime:
 
                     decision = report.decision
                     self._last_reflection = decision
+                    ref_r_tok = extract_reasoning_tokens(report.usage)
+                    ref_r_disp = ref_r_tok if ref_r_tok is not None else (0 if report.usage else "-")
+                    print(
+                        f"[REFLECT] step={step} elapsed={report.elapsed_ms:.0f}ms "
+                        f"reasoning_tokens={ref_r_disp} completed={decision.task_completed} "
+                        f"continue={decision.should_continue} plan={decision.next_action_plan[:80]!r}",
+                        flush=True,
+                    )
                     self.history.log_reflection(
                         step,
                         decision,
                         elapsed_ms=report.elapsed_ms,
                         reasoning_preview=report.reasoning_content,
+                        reasoning_tokens=ref_r_tok,
+                        usage=report.usage,
                     )
 
                     # Slow-model tool loop: supports BOTH interval history recall (actions + screenshots)
@@ -1812,11 +1871,21 @@ class SkyDiveRuntime:
                             self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
                         decision = report.decision
                         self._last_reflection = decision
+                        ref_r_tok = extract_reasoning_tokens(report.usage)
+                        ref_r_disp = ref_r_tok if ref_r_tok is not None else (0 if report.usage else "-")
+                        print(
+                            f"[REFLECT] step={step} round={tool_rounds} elapsed={report.elapsed_ms:.0f}ms "
+                            f"reasoning_tokens={ref_r_disp} completed={decision.task_completed} "
+                            f"continue={decision.should_continue} plan={decision.next_action_plan[:80]!r}",
+                            flush=True,
+                        )
                         self.history.log_reflection(
                             step,
                             decision,
                             elapsed_ms=report.elapsed_ms,
                             reasoning_preview=report.reasoning_content,
+                            reasoning_tokens=ref_r_tok,
+                            usage=report.usage,
                         )
                 finally:
                     think_stop.set()
@@ -1848,12 +1917,14 @@ class SkyDiveRuntime:
                 post_think_frames = think_captured_frames
 
                 ctx_stats = self.memory.stats()
+                final_ref_r_tok = extract_reasoning_tokens(report.usage)
                 await self._emit(
                     "reflection.json",
                     step=step,
                     decision=decision.model_dump(),
                     elapsed_ms=round(report.elapsed_ms, 1),
                     usage=report.usage,
+                    reasoning_tokens=final_ref_r_tok,
                     has_reasoning=bool(report.reasoning_content),
                 )
                 await self._emit("context.stats", **ctx_stats)

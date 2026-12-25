@@ -240,6 +240,7 @@ def test_web_console_and_session_android_phone_e2e(tmp_path, monkeypatch):
     cfg.context.runs_dir = str(tmp_path)
     cfg.context.persistent_desktop_memory = False
     cfg.context.restore_recent_memory = False
+    cfg.agent.coord_space = "pixel"
     cfg.agent.dry_run = False
     cfg.agent.watch_max_edge = 1280
     cfg.agent.post_action_settle_ms = 0
@@ -380,6 +381,7 @@ def test_android_screencap_shell_fallback_and_live_hotswitch_no_desktop_ink(tmp_
     cfg.context.runs_dir = str(tmp_path)
     cfg.context.persistent_desktop_memory = False
     cfg.context.restore_recent_memory = False
+    cfg.agent.coord_space = "pixel"
     cfg.agent.dry_run = False
     cfg.agent.watch_max_edge = 1280
     cfg.agent.post_action_settle_ms = 0

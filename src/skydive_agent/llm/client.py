@@ -46,6 +46,23 @@ class LLMCallResult:
     usage: dict[str, Any] = field(default_factory=dict)
 
 
+def extract_reasoning_tokens(usage: dict[str, Any] | None) -> int | None:
+    """Extract reasoning/thinking token count from OpenAI/DeepSeek/vLLM usage dicts."""
+    if not isinstance(usage, dict) or not usage:
+        return None
+    for container_key in ("completion_tokens_details", "output_tokens_details"):
+        details = usage.get(container_key)
+        if isinstance(details, dict):
+            val = details.get("reasoning_tokens")
+            if isinstance(val, (int, float)):
+                return int(val)
+    for top_key in ("reasoning_tokens", "thinking_tokens"):
+        val = usage.get(top_key)
+        if isinstance(val, (int, float)):
+            return int(val)
+    return None
+
+
 class DualModeLLM(Protocol):
     last_usage: dict[str, Any]
     last_ttft_ms: float | None
@@ -196,12 +213,21 @@ class UnifiedDualModeLLM:
         base = sanitize_ascii_field(self.cfg.base_url).rstrip("/")
         return f"{base}/chat/completions"
 
+    def _is_official_deepseek_endpoint(self) -> bool:
+        u = (self.cfg.base_url or "").strip().lower()
+        return "api.deepseek.com" in u
+
     def _supports_template_kwargs(self) -> bool:
         d = (self.cfg.dialect or "").strip().lower()
         u = (self.cfg.base_url or "").strip().lower()
         if d in ("openai", "gemini", "openai_realtime", "gemini_live"):
             return False
-        if "api.openai.com" in u or "generativelanguage.googleapis.com" in u or self._is_opencode_endpoint():
+        if (
+            "api.openai.com" in u
+            or "generativelanguage.googleapis.com" in u
+            or self._is_opencode_endpoint()
+            or self._is_official_deepseek_endpoint()
+        ):
             return False
         return True
 
@@ -214,7 +240,10 @@ class UnifiedDualModeLLM:
             "max_tokens": self.cfg.action_max_tokens,
             "temperature": 0.1,
         }
-        if self._supports_template_kwargs():
+        if self._is_official_deepseek_endpoint():
+            # Official DeepSeek V4.1+ API uses top-level `thinking` object and ignores `chat_template_kwargs`.
+            payload["thinking"] = {"type": "disabled"}
+        elif self._supports_template_kwargs():
             template_kwargs: dict[str, Any] = {"enable_thinking": False}
             if self.cfg.dialect.lower() == "deepseek":
                 template_kwargs["thinking_mode"] = "chat"
@@ -230,7 +259,11 @@ class UnifiedDualModeLLM:
             "max_tokens": self.cfg.reflect_max_tokens,
             "response_format": {"type": "json_object"},
         }
-        if self._supports_template_kwargs():
+        if self._is_official_deepseek_endpoint():
+            # Official DeepSeek V4.1+ API requires top-level `thinking` + `reasoning_effort`.
+            payload["thinking"] = {"type": "enabled"}
+            payload["reasoning_effort"] = self.cfg.reflect_reasoning_effort
+        elif self._supports_template_kwargs():
             template_kwargs: dict[str, Any] = {
                 "enable_thinking": True,
                 "reasoning_effort": self.cfg.reflect_reasoning_effort,
