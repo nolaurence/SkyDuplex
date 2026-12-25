@@ -138,7 +138,7 @@ npm install
 npm run dist:nsis
 ```
 
-Output: `electron-app/release/SkyDuplex-Setup-<version>-x64.exe`
+Output: `release/SkyDuplex-Setup-<version>-x64.exe`
 
 ### macOS (`arm64` DMG)
 
@@ -148,7 +148,7 @@ npm install
 npm run dist:mac
 ```
 
-Output: `electron-app/release/SkyDuplex-<version>-arm64.dmg`
+Output: `release/SkyDuplex-<version>-arm64.dmg`
 
 ## Default Hotkeys & Configuration
 
@@ -204,5 +204,6 @@ pytest
 
 ## Acknowledgments & License
 
-- Built upon open-source desktop agent explorations including **MiniSkydive**, and powered by **Electron**, **Ant Design**, **Silero VAD**, **Sherpa-ONNX / SenseVoice**, and **MiniCPM-o / llama.cpp**.
-- Released under the [Apache License 2.0](LICENSE).
+- **Upstream Origin**: Forked from [MiG-NJU/MiniSkydive](https://github.com/MiG-NJU/MiniSkydive) (Apache-2.0; see also the upstream technical report [arXiv:2612.35593](https://arxiv.org/abs/2612.35593)) and evolved into **SkyDuplex** with a redesigned cross-platform Electron desktop shell, pluggable full-duplex voice frontend, Windows system-level AEC, AX/UIA hybrid perception, and standalone packaging.
+- **Open-Source Ecosystem**: Powered by **Electron**, **Ant Design**, **Silero VAD**, **Sherpa-ONNX / SenseVoice**, and **MiniCPM-o / llama.cpp**.
+- **License**: Released under the [Apache License 2.0](LICENSE). All original license and third-party attribution files are preserved.

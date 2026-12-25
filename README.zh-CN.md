@@ -138,7 +138,7 @@ npm install
 npm run dist:nsis
 ```
 
-产物路径：`electron-app/release/SkyDuplex-Setup-<version>-x64.exe`
+产物路径：`release/SkyDuplex-Setup-<version>-x64.exe`
 
 ### macOS 安装镜像（`arm64` DMG）
 
@@ -148,7 +148,7 @@ npm install
 npm run dist:mac
 ```
 
-产物路径：`electron-app/release/SkyDuplex-<version>-arm64.dmg`
+产物路径：`release/SkyDuplex-<version>-arm64.dmg`
 
 ## 默认快捷键与配置
 
@@ -204,5 +204,6 @@ pytest
 
 ## 致谢与开源协议
 
-- 致谢 **MiniSkydive** 等开源桌面智能体探索工作，以及 **Electron**、**Ant Design**、**Silero VAD**、**Sherpa-ONNX / SenseVoice**、**MiniCPM-o / llama.cpp** 等开源生态。
-- 本项目基于 [Apache License 2.0](LICENSE) 协议开源。
+- **上游来源**：本项目 Fork 自 [MiG-NJU/MiniSkydive](https://github.com/MiG-NJU/MiniSkydive)（Apache-2.0，上游技术报告：[arXiv:2612.35593](https://arxiv.org/abs/2612.35593)），在其基础上演进并重塑为 **SkyDuplex**（新增跨平台 Electron 桌面外壳、可插拔多源全双工语音前台、Windows 系统级 AEC、AX/UIA 混合感知与独立安装包等）。
+- **开源生态**：感谢 **Electron**、**Ant Design**、**Silero VAD**、**Sherpa-ONNX / SenseVoice**、**MiniCPM-o / llama.cpp** 等开源项目。
+- **开源协议**：本项目基于 [Apache License 2.0](LICENSE) 协议开源，完整保留原有许可证及第三方组件归属声明。
