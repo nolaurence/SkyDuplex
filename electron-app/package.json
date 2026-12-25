@@ -3,7 +3,7 @@
   "productName": "MiniSkydive",
   "version": "0.3.0",
   "private": true,
-  "description": "全双工桌面 Computer-Use Agent（MiniSkydive Python Sidecar + OpenSky 交互范式 + Windows 原生 Fluent UI v9）",
+  "description": "全双工桌面 Computer-Use Agent（MiniSkydive 样式组件 + MiniCPM-o 5.5 实时协议 + Python Sidecar）",
   "main": "dist/main/main/index.js",
   "scripts": {
     "dev:renderer": "vite",
@@ -78,8 +78,6 @@
     }
   },
   "dependencies": {
-    "@fluentui/react-components": "^9.56.0",
-    "@fluentui/react-icons": "^2.0.260",
     "react": "^18.3.1",
     "react-dom": "^18.3.1"
   },

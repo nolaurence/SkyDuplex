@@ -5,18 +5,13 @@ function titleBarOverlayOptions(): Electron.TitleBarOverlayOptions {
   const isDark = nativeTheme.shouldUseDarkColors;
   return {
     color: "#00000000",
-    symbolColor: isDark ? "#f3f3f3" : "#1a1a1a",
-    height: 36,
+    symbolColor: isDark ? "#f3f4f6" : "#1f3249",
+    height: 40,
   };
 }
 
-function applyWindowsMica(win: BrowserWindow): void {
-  if (process.platform !== "win32") return;
-  try {
-    win.setBackgroundMaterial("mica");
-  } catch {
-    // Windows 10 graceful fallback
-  }
+function surfaceBgColor(): string {
+  return nativeTheme.shouldUseDarkColors ? "#151820" : "#f5f7fb";
 }
 
 export class WindowManager {
@@ -47,7 +42,7 @@ export class WindowManager {
     };
   }
 
-  /** OpenSky 风格底部居中 Windows 11 原生 DWM Mica 悬浮控制条 */
+  /** MiniSkydive 风格底部居中透明毛玻璃胶囊悬浮条（跨平台一致，无方形窗口边框） */
   createFloatingBar(): BrowserWindow {
     if (this.barWindow && !this.barWindow.isDestroyed()) {
       this.barWindow.show();
@@ -55,42 +50,29 @@ export class WindowManager {
     }
     const primary = screen.getPrimaryDisplay();
     const { x, y, width, height } = primary.workArea;
-    const barW = 668;
-    const barH = 98;
+    const barW = 620;
+    const barH = 104;
     const bx = Math.round(x + (width - barW) / 2);
-    const by = Math.round(y + height - barH - 20);
-    const isWin = process.platform === "win32";
+    const by = Math.round(y + height - barH - 12);
 
     const win = new BrowserWindow({
       x: bx,
       y: by,
       width: barW,
       height: barH,
-      // Windows 11 原生 DWM Mica 要求 transparent: false + backgroundColor: "#00000000" + titleBarStyle: "hidden"
-      // 不设置 titleBarOverlay 以保持悬浮条无系统三键，同时保留 Win11 原生圆角、阴影与真 Mica 材质
-      ...(isWin
-        ? {
-            titleBarStyle: "hidden" as const,
-            transparent: false,
-            backgroundColor: "#00000000",
-            backgroundMaterial: "mica" as const,
-            roundedCorners: true,
-          }
-        : {
-            frame: false,
-            transparent: true,
-          }),
+      frame: false,
+      transparent: true,
+      backgroundColor: "#00000000",
       resizable: false,
       maximizable: false,
       minimizable: false,
       skipTaskbar: true,
       alwaysOnTop: true,
-      hasShadow: true,
+      hasShadow: false,
       focusable: true,
       webPreferences: this.commonWebPreferences,
     });
 
-    applyWindowsMica(win);
     win.setAlwaysOnTop(true, "screen-saver");
     // 截屏自排除，防止 Python 侧视觉模型看到悬浮条
     try {
@@ -145,7 +127,7 @@ export class WindowManager {
     return win;
   }
 
-  /** Windows 11 原生 DWM Mica 材质 Fluent UI 设置中心 */
+  /** MiniSkydive 风格侧边栏分栏设置窗口 */
   openSettings(): BrowserWindow {
     if (this.settingsWindow && !this.settingsWindow.isDestroyed()) {
       this.settingsWindow.show();
@@ -153,25 +135,29 @@ export class WindowManager {
       return this.settingsWindow;
     }
     const isWin = process.platform === "win32";
+    const isMac = process.platform === "darwin";
     const win = new BrowserWindow({
-      width: 980,
-      height: 720,
-      minWidth: 840,
-      minHeight: 600,
+      width: 900,
+      height: 660,
+      minWidth: 760,
+      minHeight: 540,
       title: "MiniSkydive 设置",
       autoHideMenuBar: true,
-      backgroundColor: isWin ? "#00000000" : nativeTheme.shouldUseDarkColors ? "#202020" : "#f3f3f3",
+      backgroundColor: surfaceBgColor(),
       ...(isWin
         ? {
-            backgroundMaterial: "mica" as const,
             titleBarStyle: "hidden" as const,
             titleBarOverlay: titleBarOverlayOptions(),
             roundedCorners: true,
           }
-        : {}),
+        : isMac
+          ? {
+              titleBarStyle: "hiddenInset" as const,
+              trafficLightPosition: { x: 14, y: 14 },
+            }
+          : {}),
       webPreferences: this.commonWebPreferences,
     });
-    applyWindowsMica(win);
     void win.loadURL(this.surfaceUrl("settings"));
     win.on("closed", () => {
       this.settingsWindow = null;
@@ -180,7 +166,7 @@ export class WindowManager {
     return win;
   }
 
-  /** 高危操作置顶确认弹窗（同步使用 Win11 Mica 材质） */
+  /** 高危操作置顶确认弹窗（MiniSkydive 样式） */
   openConfirmDialog(payload: unknown): BrowserWindow {
     if (this.confirmWindow && !this.confirmWindow.isDestroyed()) {
       this.confirmWindow.webContents.send("confirm:payload", payload);
@@ -190,8 +176,8 @@ export class WindowManager {
     }
     const primary = screen.getPrimaryDisplay();
     const { x, y, width, height } = primary.workArea;
-    const cw = 468;
-    const ch = 310;
+    const cw = 460;
+    const ch = 296;
     const isWin = process.platform === "win32";
 
     const win = new BrowserWindow({
@@ -206,10 +192,9 @@ export class WindowManager {
       skipTaskbar: true,
       title: "高危操作安全确认",
       autoHideMenuBar: true,
-      backgroundColor: isWin ? "#00000000" : nativeTheme.shouldUseDarkColors ? "#202020" : "#ffffff",
+      backgroundColor: surfaceBgColor(),
       ...(isWin
         ? {
-            backgroundMaterial: "mica" as const,
             titleBarStyle: "hidden" as const,
             titleBarOverlay: titleBarOverlayOptions(),
             roundedCorners: true,
@@ -217,7 +202,6 @@ export class WindowManager {
         : {}),
       webPreferences: this.commonWebPreferences,
     });
-    applyWindowsMica(win);
     win.setAlwaysOnTop(true, "screen-saver");
     void win.loadURL(this.surfaceUrl("confirm"));
     win.webContents.once("did-finish-load", () => {
@@ -231,12 +215,14 @@ export class WindowManager {
   }
 
   syncThemeOverlay(): void {
-    if (process.platform !== "win32") return;
-    const overlay = titleBarOverlayOptions();
+    const bg = surfaceBgColor();
     for (const w of [this.settingsWindow, this.confirmWindow]) {
       if (w && !w.isDestroyed()) {
         try {
-          w.setTitleBarOverlay(overlay);
+          w.setBackgroundColor(bg);
+          if (process.platform === "win32") {
+            w.setTitleBarOverlay(titleBarOverlayOptions());
+          }
         } catch {
           // ignore
         }

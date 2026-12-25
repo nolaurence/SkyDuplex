@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from "react";
-import { Caption1, tokens } from "@fluentui/react-components";
 import type { CursorTargetMessage } from "../../shared/protocol";
+import { MSStatusOrb } from "../components/MSComponents";
 
 interface RippleItem {
   id: number;
@@ -50,10 +50,11 @@ export function CursorOverlay({ isDark }: { isDark: boolean }) {
 
   const cx = cursor ? cursor.nx * window.innerWidth : -100;
   const cy = cursor ? cursor.ny * window.innerHeight : -100;
+  const isClick = cursor?.action === "click" || cursor?.action === "scroll";
 
   return (
     <div style={{ position: "fixed", inset: 0, pointerEvents: "none", overflow: "hidden" }}>
-      {/* 点击/滚动波纹反馈 */}
+      {/* 点击/滚动靛青波纹反馈（复刻 MiniSkydive MSDesign） */}
       {ripples.map((r) => (
         <div
           key={r.id}
@@ -65,12 +66,13 @@ export function CursorOverlay({ isDark }: { isDark: boolean }) {
             width: 34,
             height: 34,
             borderRadius: "50%",
-            border: `2.5px solid ${tokens.colorBrandBackground}`,
+            border: "2.5px solid #6366F1",
+            boxShadow: "0 0 12px rgba(99, 102, 241, 0.45)",
           }}
         />
       ))}
 
-      {/* 平滑滑行 AI 虚拟光标 */}
+      {/* 平滑滑行 MiniSkydive 虚拟 AI 光标（靛蓝指针 + AI 胶囊标签） */}
       {cursor && visible && (
         <div
           style={{
@@ -81,57 +83,83 @@ export function CursorOverlay({ isDark }: { isDark: boolean }) {
             transition: "transform 160ms cubic-bezier(0.22, 1, 0.36, 1)",
             display: "flex",
             alignItems: "flex-start",
-            gap: 6,
+            gap: 4,
           }}
         >
-          <svg width="24" height="24" viewBox="0 0 24 24" style={{ filter: "drop-shadow(0 2px 6px rgba(0,0,0,0.4))" }}>
+          <svg width="24" height="24" viewBox="0 0 24 24" style={{ filter: "drop-shadow(0 2px 6px rgba(0,0,0,0.45))" }}>
             <path
               d="M4 3 L19 11 L12 13 L9 20 Z"
-              fill="#0078D4"
+              fill={isClick ? "#38BDF8" : "#6366F1"}
               stroke="#FFFFFF"
               strokeWidth="1.8"
               strokeLinejoin="round"
             />
           </svg>
-          {cursor.label && (
-            <div
+          <div style={{ marginTop: 14, display: "flex", alignItems: "center", gap: 4 }}>
+            <span
               style={{
-                marginTop: 14,
-                padding: "3px 8px",
-                borderRadius: 6,
-                background: isDark ? "rgba(24,24,24,0.88)" : "rgba(0,120,212,0.92)",
-                color: "#fff",
-                fontSize: 12,
-                boxShadow: "0 4px 12px rgba(0,0,0,0.25)",
-                whiteSpace: "nowrap",
+                padding: "1px 6px",
+                borderRadius: 999,
+                background: "#4F46E5",
+                color: "#FFFFFF",
+                fontSize: 10,
+                fontWeight: 700,
+                letterSpacing: "0.04em",
+                boxShadow: "0 2px 8px rgba(79, 70, 229, 0.45)",
               }}
             >
-              {cursor.label}
-            </div>
-          )}
+              AI
+            </span>
+            {cursor.label && (
+              <span
+                style={{
+                  padding: "2px 8px",
+                  borderRadius: 999,
+                  background: isDark ? "rgba(20, 24, 33, 0.88)" : "rgba(255, 255, 255, 0.92)",
+                  border: isDark ? "1px solid rgba(255,255,255,0.14)" : "1px solid rgba(79,70,229,0.22)",
+                  color: isDark ? "#F8FAFC" : "#1F3249",
+                  fontSize: 11.5,
+                  boxShadow: "0 4px 12px rgba(0,0,0,0.22)",
+                  whiteSpace: "nowrap",
+                }}
+              >
+                {cursor.label}
+              </span>
+            )}
+          </div>
         </div>
       )}
 
-      {/* 底部实时字幕气泡（位于悬浮条上方） */}
+      {/* 底部实时字幕气泡（复刻 MiniSkydive SkydiveCaptions + StatusOrb） */}
       {caption && (
         <div
           style={{
             position: "absolute",
             left: "50%",
-            bottom: 158,
+            bottom: 124,
             transform: "translateX(-50%)",
-            maxWidth: 640,
-            padding: "8px 16px",
-            borderRadius: 10,
-            backdropFilter: "blur(20px)",
-            background: isDark ? "rgba(28, 28, 28, 0.85)" : "rgba(255, 255, 255, 0.90)",
-            boxShadow: "0 8px 24px rgba(0,0,0,0.18), 0 0 0 1px rgba(128,128,128,0.2)",
+            maxWidth: 620,
+            padding: "8px 15px",
+            borderRadius: 999,
+            backdropFilter: "blur(22px)",
+            WebkitBackdropFilter: "blur(22px)",
+            background: isDark ? "rgba(20, 24, 33, 0.88)" : "rgba(252, 254, 255, 0.92)",
+            border: isDark ? "1px solid rgba(255,255,255,0.14)" : "1px solid rgba(217,227,241,0.95)",
+            boxShadow: isDark
+              ? "0 8px 26px rgba(0,0,0,0.42)"
+              : "0 8px 24px rgba(15,23,42,0.14)",
+            display: "flex",
+            alignItems: "center",
+            gap: 9,
           }}
         >
-          <Caption1 style={{ fontSize: 13 }}>
-            <strong>{caption.role === "user" ? "你：" : caption.role === "assistant" ? "助手：" : "进度："}</strong>
+          <MSStatusOrb size={18} done={caption.role === "status"} />
+          <span style={{ fontSize: 13, color: isDark ? "#F8FAFC" : "#1F3249", lineHeight: 1.4 }}>
+            <strong style={{ color: isDark ? "#94F2FF" : "#4F46E5" }}>
+              {caption.role === "user" ? "你：" : caption.role === "assistant" ? "AI：" : ""}
+            </strong>
             {caption.text}
-          </Caption1>
+          </span>
         </div>
       )}
     </div>

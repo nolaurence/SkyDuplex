@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from "react";
 import ReactDOM from "react-dom/client";
-import { FluentProvider, webDarkTheme, webLightTheme } from "@fluentui/react-components";
 import "./styles.css";
 import { ConfirmDialog } from "./views/ConfirmDialog";
 import { CursorOverlay } from "./views/CursorOverlay";
@@ -23,19 +22,9 @@ function AppShell() {
   }, []);
 
   const isDark = themeMode === "dark";
-  const theme = isDark ? webDarkTheme : webLightTheme;
 
   return (
-    <FluentProvider
-      theme={theme}
-      className={isDark ? "mica-surface-dark" : "mica-surface-light"}
-      style={{
-        height: "100%",
-        width: "100%",
-        // 必须保持透明，让 Windows 11 原生 DWM Mica 材质透出而不被 FluentProvider 默认不透明底色盖住
-        background: "transparent",
-      }}
-    >
+    <div className="ms-root" data-theme={isDark ? "dark" : "light"}>
       {surface === "overlay" ? (
         <CursorOverlay isDark={isDark} />
       ) : surface === "settings" ? (
@@ -45,7 +34,7 @@ function AppShell() {
       ) : (
         <FloatingBar isDark={isDark} />
       )}
-    </FluentProvider>
+    </div>
   );
 }
 

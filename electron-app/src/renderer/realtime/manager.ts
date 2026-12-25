@@ -1,12 +1,12 @@
 /**
- * 可插拔全双工实时语音前台引擎（云端 Realtime API + 本地全模态服务 + 本地流式 ASR 回退）
+ * 可插拔全双工实时语音前台引擎（ModelBest MiniCPM-o 5.5 + 云端 Realtime API + 本地全模态服务 + 本地流式 ASR 回退）
  *
  * 核心设计约束：
  * 1. 绝不阻塞语音主循环：所有 CUA 工具调用（run_cua / steer_cua / stop_cua / confirm_cua）
  *    立即返回 `{ accepted: true, taskId }`，后台由 Python Sidecar 异步执行并通过 task_event 回传。
  * 2. 屏幕上下文同步：接收 Python Sidecar 推送的 status.summary 与低频 screen_frame，
  *    按节奏注入前台语音模型，既避免“盲人传话”也避免碎嘴刷屏（借鉴 task-reporter 思路）。
- * 3. 支持打断（barge-in）：检测到用户开口时立刻 flush 语音外放缓冲区。
+ * 3. 支持打断（barge-in）：检测到用户开口时立刻 flush 语音外放缓冲区（原生全双工由模型自行切换 listen）。
  */
 
 import type {
@@ -16,7 +16,14 @@ import type {
   StatusMessage,
   TaskEventMessage,
 } from "../../shared/protocol";
-import { AecMicrophoneCapture, base64ToInt16, int16ToBase64, PcmAudioPlayer } from "../audio/aecMic";
+import {
+  AecMicrophoneCapture,
+  base64ToInt16,
+  decodeFloat32Base64,
+  encodeFloat32Base64,
+  int16ToBase64,
+  PcmAudioPlayer,
+} from "../audio/aecMic";
 
 export interface RealtimePreset {
   id: RealtimeProviderId;
@@ -30,9 +37,19 @@ export interface RealtimePreset {
 }
 
 export const REALTIME_PRESETS: Record<RealtimeProviderId, RealtimePreset> = {
+  minicpm_o_5_5: {
+    id: "minicpm_o_5_5",
+    label: "ModelBest MiniCPM-o 5.5（云端原生全双工 · 推荐）",
+    endpoint: "https://api.modelbest.cn/v1",
+    defaultModel: "MiniCPM-o-5.5",
+    sampleRate: 16000,
+    supportsMultimodalFrame: true,
+    supportsToolCalling: true,
+    note: "只需填写 Base URL（国内 https://api.modelbest.cn/v1 或海外 https://api.modelbest.ai/v1）与 API Key 即可使用，原生支持全双工语音、屏幕画面流（omni）与 FC 工具调用。",
+  },
   qwen_omni_realtime: {
     id: "qwen_omni_realtime",
-    label: "阿里云百炼 Qwen-Omni-Realtime（国内推荐）",
+    label: "阿里云百炼 Qwen-Omni-Realtime（国内）",
     endpoint: "wss://dashscope.aliyuncs.com/api-ws/v1/realtime",
     defaultModel: "qwen-omni-turbo-realtime",
     sampleRate: 16000,
@@ -42,7 +59,7 @@ export const REALTIME_PRESETS: Record<RealtimeProviderId, RealtimePreset> = {
   },
   glm_realtime: {
     id: "glm_realtime",
-    label: "智谱 GLM-Realtime（国内推荐）",
+    label: "智谱 GLM-Realtime（国内）",
     endpoint: "wss://open.bigmodel.cn/api/paas/v4/realtime",
     defaultModel: "glm-realtime",
     sampleRate: 16000,
@@ -92,6 +109,57 @@ export const REALTIME_PRESETS: Record<RealtimeProviderId, RealtimePreset> = {
     note: "零云端依赖离线语音指令直通 Python Sidecar。",
   },
 };
+
+const O55_INPUT_RATE = 16000;
+const O55_FRAME_W = 640;
+const O55_FRAME_H = 360;
+
+/**
+ * 将用户填写的任意 Base URL 归一化为 ModelBest MiniCPM-o 5.5 实时 WebSocket URL：
+ * - https://api.modelbest.cn          -> wss://api.modelbest.cn/v1/realtime?model=MiniCPM-o-5.5&mode=omni
+ * - https://api.modelbest.cn/v1       -> wss://api.modelbest.cn/v1/realtime?model=MiniCPM-o-5.5&mode=omni
+ * - wss://api.modelbest.cn/v1/realtime -> 保留路径并补全 model / mode
+ * - http://127.0.0.1:8080/v1          -> ws://127.0.0.1:8080/v1/realtime?...
+ */
+export function buildMiniCpmO55WsUrl(
+  rawBaseUrl: string,
+  model: string,
+  mode: "audio" | "omni"
+): string {
+  let trimmed = (rawBaseUrl || "https://api.modelbest.cn/v1").trim();
+  if (!trimmed) {
+    trimmed = "https://api.modelbest.cn/v1";
+  }
+  if (!/^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(trimmed)) {
+    trimmed = `https://${trimmed}`;
+  }
+  const u = new URL(trimmed);
+  if (u.protocol === "https:") {
+    u.protocol = "wss:";
+  } else if (u.protocol === "http:") {
+    u.protocol = "ws:";
+  } else if (u.protocol !== "wss:" && u.protocol !== "ws:") {
+    throw new Error("Base URL 必须使用 http(s):// 或 ws(s):// 协议");
+  }
+
+  const cleanPath = u.pathname.replace(/\/+$/, "");
+  if (cleanPath === "" || cleanPath === "/") {
+    u.pathname = "/v1/realtime";
+  } else if (cleanPath === "/v1") {
+    u.pathname = "/v1/realtime";
+  } else {
+    u.pathname = cleanPath;
+  }
+
+  const cleanModel = (model || "MiniCPM-o-5.5").trim();
+  if (cleanModel && !u.searchParams.has("model")) {
+    u.searchParams.set("model", cleanModel);
+  }
+  if (!u.searchParams.has("mode")) {
+    u.searchParams.set("mode", mode);
+  }
+  return u.toString();
+}
 
 const CUA_SYSTEM_INSTRUCTIONS = `你是 MiniSkydive 的全双工实时语音前台助手。
 你的职责是与用户自然、简短地语音交流，并通过异步工具调度后台桌面操控大脑（Python Sidecar）：
@@ -177,6 +245,20 @@ export class RealtimeVoiceManager {
   private lastErrorMsg: string | null = null;
   private active = false;
 
+  // MiniCPM-o 5.5 FC Duplex state (1s 16kHz Float32 LE PCM units + fixed 640x360 JPEG frame)
+  private o55SessionReady = false;
+  private o55Mode: "audio" | "omni" = "omni";
+  private o55UnitIndex = 0;
+  private o55EventSeq = 0;
+  private o55RawChunks: Float32Array[] = [];
+  private o55RawCount = 0;
+  private o55HandledTools = new Set<string>();
+  private o55SpokenBuf = "";
+  private o55LatestFrame = "";
+  private o55FallbackFrame = "";
+  private o55Canvas: HTMLCanvasElement | null = null;
+  private o55Resizing = false;
+
   constructor(settings: AppSettings, actions: RealtimeBridgeActions) {
     this.settings = settings;
     this.actions = actions;
@@ -186,7 +268,10 @@ export class RealtimeVoiceManager {
     const providerChanged =
       settings.realtimeProvider !== this.settings.realtimeProvider ||
       settings.realtimeEndpoint !== this.settings.realtimeEndpoint ||
-      settings.realtimeModel !== this.settings.realtimeModel;
+      settings.realtimeModel !== this.settings.realtimeModel ||
+      settings.realtimeApiKey !== this.settings.realtimeApiKey ||
+      (settings.realtimeProvider === "minicpm_o_5_5" &&
+        settings.sendScreenFramesToRealtime !== this.settings.sendScreenFramesToRealtime);
     this.settings = settings;
     if (this.active && providerChanged) {
       void this.restart();
@@ -205,7 +290,7 @@ export class RealtimeVoiceManager {
     if (this.active) return;
     this.active = true;
     this.lastErrorMsg = null;
-    const preset = REALTIME_PRESETS[this.settings.realtimeProvider];
+    const preset = REALTIME_PRESETS[this.settings.realtimeProvider] || REALTIME_PRESETS.minicpm_o_5_5;
     this.actions.onConnectionState("connecting", `正在连接 ${preset.label}...`);
 
     if (this.settings.realtimeProvider === "local_asr_fallback") {
@@ -220,13 +305,18 @@ export class RealtimeVoiceManager {
     this.active = false;
     this.mic.stop();
     this.player.flush();
+    this.resetO55State();
     if (this.ws) {
+      const ws = this.ws;
+      this.ws = null;
       try {
-        this.ws.close();
+        if (this.settings.realtimeProvider === "minicpm_o_5_5" && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: "session.close" }));
+        }
+        ws.close(1000, "client_close");
       } catch {
         // ignore
       }
-      this.ws = null;
     }
     this.actions.onConnectionState("disconnected", "语音未开启");
   }
@@ -234,6 +324,73 @@ export class RealtimeVoiceManager {
   async restart(): Promise<void> {
     this.stop();
     await this.start();
+  }
+
+  private resetO55State(): void {
+    this.o55SessionReady = false;
+    this.o55UnitIndex = 0;
+    this.o55RawChunks = [];
+    this.o55RawCount = 0;
+    this.o55HandledTools.clear();
+    this.o55SpokenBuf = "";
+    this.o55LatestFrame = "";
+  }
+
+  /** 生成固定 640×360 的深色占位 JPEG（避免首秒无画面触发 input_mode_error） */
+  private ensureO55FallbackFrame(): string {
+    if (this.o55FallbackFrame) return this.o55FallbackFrame;
+    if (typeof document === "undefined") return "";
+    const canvas = this.o55Canvas || document.createElement("canvas");
+    this.o55Canvas = canvas;
+    canvas.width = O55_FRAME_W;
+    canvas.height = O55_FRAME_H;
+    const ctx = canvas.getContext("2d", { alpha: false });
+    if (ctx) {
+      ctx.fillStyle = "#151820";
+      ctx.fillRect(0, 0, O55_FRAME_W, O55_FRAME_H);
+      const dataUrl = canvas.toDataURL("image/jpeg", 0.65);
+      this.o55FallbackFrame = dataUrl.slice(dataUrl.indexOf(",") + 1);
+    }
+    return this.o55FallbackFrame;
+  }
+
+  /** 将 Sidecar 推送的屏幕帧统一缩放到固定 640×360 JPEG（MiniCPM-o 5.5 要求整个会话分辨率固定） */
+  private updateO55FixedFrame(frame: ScreenFrameMessage): void {
+    if (typeof document === "undefined" || typeof Image === "undefined" || this.o55Resizing) {
+      return;
+    }
+    const rawData = frame.data.includes(",") ? frame.data : `data:${frame.mimeType || "image/jpeg"};base64,${frame.data}`;
+    this.o55Resizing = true;
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const canvas = this.o55Canvas || document.createElement("canvas");
+        this.o55Canvas = canvas;
+        canvas.width = O55_FRAME_W;
+        canvas.height = O55_FRAME_H;
+        const ctx = canvas.getContext("2d", { alpha: false });
+        if (ctx) {
+          ctx.fillStyle = "#000000";
+          ctx.fillRect(0, 0, O55_FRAME_W, O55_FRAME_H);
+          const scale = Math.min(O55_FRAME_W / Math.max(1, img.width), O55_FRAME_H / Math.max(1, img.height));
+          const dw = Math.round(img.width * scale);
+          const dh = Math.round(img.height * scale);
+          const dx = Math.floor((O55_FRAME_W - dw) / 2);
+          const dy = Math.floor((O55_FRAME_H - dh) / 2);
+          ctx.drawImage(img, dx, dy, dw, dh);
+          const dataUrl = canvas.toDataURL("image/jpeg", 0.68);
+          this.o55LatestFrame = dataUrl.slice(dataUrl.indexOf(",") + 1);
+        }
+      } catch {
+        // ignore resize errors
+      } finally {
+        this.o55Resizing = false;
+      }
+    };
+    img.onerror = () => {
+      this.o55Resizing = false;
+    };
+    img.src = rawData;
   }
 
   /** 将 Python Sidecar 推送的精简状态同步给前台语音模型（避免“盲人传话”） */
@@ -272,6 +429,13 @@ export class RealtimeVoiceManager {
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN) return;
     const provider = this.settings.realtimeProvider;
 
+    if (provider === "minicpm_o_5_5") {
+      if (this.o55Mode === "omni") {
+        this.updateO55FixedFrame(frame);
+      }
+      return;
+    }
+
     if (provider === "gemini_live_1") {
       this.sendJson({
         realtimeInput: {
@@ -304,6 +468,17 @@ export class RealtimeVoiceManager {
   private injectContextNote(text: string, speakNow: boolean): void {
     const p = this.settings.realtimeProvider;
     if (p === "local_asr_fallback" || p === "local_omni") return;
+
+    if (p === "minicpm_o_5_5") {
+      if (!this.o55SessionReady) return;
+      this.o55EventSeq += 1;
+      this.sendJson({
+        type: "input.standalone_event",
+        event_id: `evt_${String(this.o55EventSeq).padStart(6, "0")}`,
+        content: text,
+      });
+      return;
+    }
 
     if (p === "gemini_live_1") {
       this.sendJson({
@@ -369,6 +544,15 @@ export class RealtimeVoiceManager {
     if (provider === "local_omni") {
       return this.settings.localOmniEndpoint || preset.endpoint;
     }
+    if (provider === "minicpm_o_5_5") {
+      this.o55Mode = this.settings.sendScreenFramesToRealtime ? "omni" : "audio";
+      return buildMiniCpmO55WsUrl(
+        this.settings.realtimeEndpoint || preset.endpoint,
+        this.settings.realtimeModel || preset.defaultModel,
+        this.o55Mode
+      );
+    }
+
     const base = (this.settings.realtimeEndpoint || preset.endpoint).trim();
     const model = (this.settings.realtimeModel || preset.defaultModel).trim();
     const key = (this.settings.realtimeApiKey || "").trim();
@@ -387,6 +571,27 @@ export class RealtimeVoiceManager {
 
   private async startRealtimeSocket(preset: RealtimePreset): Promise<void> {
     const provider = this.settings.realtimeProvider;
+    const normalizedKey = (this.settings.realtimeApiKey || "").trim().replace(/^Bearer\s+/i, "");
+
+    if (provider === "minicpm_o_5_5") {
+      if (!normalizedKey) {
+        this.lastErrorMsg = "请先在「设置 → 实时语音」填写 MiniCPM-o 5.5 API Key";
+        this.actions.onConnectionState("error", this.lastErrorMsg);
+        this.active = false;
+        return;
+      }
+      if (!/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/.test(normalizedKey)) {
+        this.lastErrorMsg = "API Key 包含无效字符（如空格或换行），请重新检查";
+        this.actions.onConnectionState("error", this.lastErrorMsg);
+        this.active = false;
+        return;
+      }
+      this.resetO55State();
+      if (this.settings.sendScreenFramesToRealtime) {
+        this.ensureO55FallbackFrame();
+      }
+    }
+
     let url: string;
     try {
       url = this.buildWsUrl(preset);
@@ -397,32 +602,46 @@ export class RealtimeVoiceManager {
     }
 
     const protocols: string[] = [];
-    if (provider === "openai_realtime" && this.settings.realtimeApiKey.trim()) {
-      protocols.push("realtime", `openai-insecure-api-key.${this.settings.realtimeApiKey.trim()}`, "openai-beta.realtime-v1");
+    if (provider === "minicpm_o_5_5") {
+      protocols.push("map.realtime", `map-api-key.${normalizedKey}`);
+    } else if (provider === "openai_realtime" && normalizedKey) {
+      protocols.push("realtime", `openai-insecure-api-key.${normalizedKey}`, "openai-beta.realtime-v1");
     }
 
     const ws = protocols.length > 0 ? new WebSocket(url, protocols) : new WebSocket(url);
     this.ws = ws;
+    let opened = false;
 
     ws.onopen = async () => {
+      opened = true;
       this.sendSessionHandshake(preset);
       if (provider === "local_omni") {
         this.actions.onConnectionState("connecting", "正在初始化本地全双工引擎（加载音视频与 TTS）...");
+      } else if (provider === "minicpm_o_5_5") {
+        this.actions.onConnectionState("connecting", "正在初始化 MiniCPM-o 5.5 FC 全双工会话...");
       } else {
         this.actions.onConnectionState("connected", `已连接 ${preset.label}（AEC 已开启）`);
       }
+
       await this.mic.start(preset.sampleRate, {
-        onPcmChunk: (pcm16) => this.pushMicChunk(pcm16),
+        onPcmChunk: (pcm16) => {
+          if (provider !== "minicpm_o_5_5") {
+            this.pushMicChunk(pcm16);
+          }
+        },
+        onFloat32Chunk: (pcmF32) => {
+          if (provider === "minicpm_o_5_5") {
+            this.pushO55Float32Chunk(pcmF32);
+          }
+        },
         onLevel: (lvl) => this.actions.onMicLevel(lvl),
         onSpeechStart: () => {
-          // Barge-in: immediately silence local AI playback when user clearly interrupts;
-          // NOTE: for native full-duplex `local_omni` (MiniCPM-o 4.5), NEVER send `response.cancel`
-          // on user speech start — the model natively listens while speaking and needs all speech
-          // chunks streamed continuously to `/v1/stream/prefill`.
-          if (provider !== "local_omni") {
+          // Native full-duplex models (MiniCPM-o 4.5 / 5.5) natively listen while speaking;
+          // NEVER send `response.cancel` on speech start.
+          if (provider !== "local_omni" && provider !== "minicpm_o_5_5") {
             this.player.flush();
           }
-          if (provider !== "gemini_live_1" && provider !== "local_omni") {
+          if (provider !== "gemini_live_1" && provider !== "local_omni" && provider !== "minicpm_o_5_5") {
             this.sendJson({ type: "response.cancel" });
           }
         },
@@ -443,16 +662,27 @@ export class RealtimeVoiceManager {
     };
 
     ws.onerror = () => {
-      this.lastErrorMsg = `连接 ${preset.label} 失败，请检查 API Key、网络或本地模型服务`;
+      this.lastErrorMsg =
+        provider === "minicpm_o_5_5"
+          ? opened
+            ? "MiniCPM-o 5.5 实时连接中断"
+            : "MiniCPM-o 5.5 握手失败，请检查 Base URL、API Key 或账户积分余额"
+          : `连接 ${preset.label} 失败，请检查 API Key、网络或本地模型服务`;
       this.actions.onConnectionState("error", this.lastErrorMsg);
     };
 
-    ws.onclose = () => {
+    ws.onclose = (ev) => {
       this.mic.stop();
       this.player.flush();
+      this.resetO55State();
       if (this.active) {
         if (this.lastErrorMsg) {
           this.actions.onConnectionState("error", this.lastErrorMsg);
+        } else if (provider === "minicpm_o_5_5" && !opened && ev.code === 1006) {
+          this.actions.onConnectionState(
+            "error",
+            "MiniCPM-o 5.5 握手被拒绝：请检查 Base URL、API Key 权限及积分余额"
+          );
         } else {
           this.actions.onConnectionState("disconnected", "Realtime 会话已断开");
         }
@@ -463,8 +693,30 @@ export class RealtimeVoiceManager {
 
   private sendSessionHandshake(preset: RealtimePreset): void {
     const provider = this.settings.realtimeProvider;
+    if (provider === "minicpm_o_5_5") {
+      // ModelBest MiniCPM-o 5.5 FC 全双工初始化（显式开启 fc_duplex: true 以支持原生工具调用与外部事件）
+      this.sendJson({
+        type: "session.init",
+        payload: {
+          fc_duplex: true,
+          system: {
+            segments: [{ kind: "text", text: CUA_SYSTEM_INSTRUCTIONS }],
+            tools: OPENAI_STYLE_TOOLS.map((t) => ({
+              type: "function",
+              function: {
+                name: t.name,
+                description: t.description,
+                parameters: t.parameters,
+              },
+            })),
+          },
+          generate_audio: true,
+        },
+      });
+      return;
+    }
+
     if (provider === "local_omni") {
-      // Compatible with MiniCPM-o 4.5 full-duplex WebSocket server & OpenAI-style local omni servers
       this.sendJson({
         type: "session.init",
         payload: { mode: "full_duplex", use_tts: true, system_prompt: CUA_SYSTEM_INSTRUCTIONS },
@@ -515,6 +767,49 @@ export class RealtimeVoiceManager {
         tool_choice: "auto",
       },
     });
+  }
+
+  /** MiniCPM-o 5.5 固定 1 秒 Unit 打包（16,000 点 16kHz 单声道 Float32 LE PCM + omni 模式下 1 帧 640×360 JPEG） */
+  private pushO55Float32Chunk(chunk: Float32Array): void {
+    if (!this.o55SessionReady || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+    this.o55RawChunks.push(chunk);
+    this.o55RawCount += chunk.length;
+
+    while (this.o55RawCount >= O55_INPUT_RATE) {
+      const unitSamples = this.takeO55Samples(O55_INPUT_RATE);
+      const input: Record<string, unknown> = {
+        input_id: `unit_${String(this.o55UnitIndex).padStart(6, "0")}`,
+        audio_base64: encodeFloat32Base64(unitSamples),
+      };
+      if (this.o55Mode === "omni") {
+        const frame = this.o55LatestFrame || this.ensureO55FallbackFrame();
+        if (frame) {
+          input.video_frames = [frame];
+        }
+      }
+      this.sendJson({ type: "input.append", input });
+      this.o55UnitIndex += 1;
+    }
+  }
+
+  private takeO55Samples(count: number): Float32Array {
+    const out = new Float32Array(count);
+    let offset = 0;
+    while (offset < count && this.o55RawChunks.length > 0) {
+      const head = this.o55RawChunks[0];
+      const need = count - offset;
+      if (head.length <= need) {
+        out.set(head, offset);
+        offset += head.length;
+        this.o55RawChunks.shift();
+      } else {
+        out.set(head.subarray(0, need), offset);
+        this.o55RawChunks[0] = head.subarray(need);
+        offset += need;
+      }
+    }
+    this.o55RawCount = Math.max(0, this.o55RawCount - count);
+    return out;
   }
 
   private pushMicChunk(pcm16: Int16Array): void {
@@ -599,8 +894,131 @@ export class RealtimeVoiceManager {
     return { accepted: false, error: `unknown_tool:${name}` };
   }
 
+  private handleMiniCpmO55Event(ev: Record<string, unknown>): void {
+    const etype = String(ev.type || "");
+
+    // 旧服务端可能先发 session.queue_done，按文档直接忽略
+    if (etype === "session.queue_done") return;
+
+    if (etype === "session.created") {
+      this.o55SessionReady = true;
+      this.o55UnitIndex = 0;
+      this.o55RawChunks = [];
+      this.o55RawCount = 0;
+      this.o55HandledTools.clear();
+      this.o55SpokenBuf = "";
+      this.lastErrorMsg = null;
+      this.actions.onConnectionState(
+        "connected",
+        `已连接 MiniCPM-o 5.5（${this.o55Mode === "omni" ? "音视频" : "纯音频"}全双工 · 请直接说话）`
+      );
+      return;
+    }
+
+    if (etype === "error") {
+      const errObj = ev.error as { code?: string; message?: string } | undefined;
+      const code = String(errObj?.code || ev.code || "error");
+      const msg = String(errObj?.message || ev.message || "");
+      this.lastErrorMsg = `MiniCPM-o 5.5 错误 (${code})${msg ? `：${msg}` : ""}`;
+      this.actions.onConnectionState("error", this.lastErrorMsg);
+      return;
+    }
+
+    if (etype === "session.closed") {
+      const reason = String(ev.reason || "closed");
+      if (reason !== "client_closed") {
+        this.lastErrorMsg = `MiniCPM-o 5.5 会话已结束：${reason}`;
+        this.actions.onConnectionState("error", this.lastErrorMsg);
+      }
+      return;
+    }
+
+    if (etype === "response.tool_call.done") {
+      const id = String(ev.tool_call_id || "").trim();
+      if (!id || this.o55HandledTools.has(id)) return;
+      this.o55HandledTools.add(id);
+
+      const errObj = ev.error as { code?: string; message?: string } | undefined;
+      let content: string;
+      if (errObj) {
+        content = JSON.stringify({
+          accepted: false,
+          error: errObj.message || errObj.code || "tool_call_parse_failed",
+        });
+      } else {
+        const call = (ev.call as { name?: string; arguments?: string | Record<string, unknown> }) || {};
+        const result = this.executeNonBlockingTool(String(call.name || ""), call.arguments ?? {});
+        content = JSON.stringify(result);
+      }
+      this.sendJson({
+        type: "input.tool_result",
+        tool_call_id: id,
+        content,
+      });
+      return;
+    }
+
+    if (etype === "response.spoken.delta") {
+      const steps = Array.isArray(ev.steps) ? (ev.steps as Array<{ kind?: string; text?: string }>) : [];
+      const deltaText = steps
+        .filter((s) => s?.kind === "text" && typeof s.text === "string")
+        .map((s) => s.text)
+        .join("");
+      if (deltaText) {
+        this.o55SpokenBuf += deltaText;
+        this.actions.onTranscript("assistant", this.o55SpokenBuf);
+      }
+      if (typeof ev.audio === "string" && ev.audio) {
+        try {
+          const samples = decodeFloat32Base64(ev.audio);
+          this.player.enqueueFloat32(samples, Number(ev.sample_rate) || 24000);
+        } catch {
+          // ignore malformed audio frame
+        }
+      }
+      return;
+    }
+
+    if (etype === "response.spoken.end") {
+      const reason = String(ev.reason || "");
+      if (reason === "turn_eos" && typeof ev.full_text === "string" && ev.full_text.trim()) {
+        this.actions.onTranscript("assistant", ev.full_text.trim());
+      }
+      if (reason === "listen") {
+        this.player.flush();
+      }
+      if (reason === "turn_eos" || reason === "listen") {
+        this.o55SpokenBuf = "";
+      }
+      return;
+    }
+
+    // 兼容普通双工（noFC）事件回退
+    if (etype === "response.output.delta") {
+      if (ev.kind === "text" && typeof ev.text === "string" && ev.text) {
+        this.o55SpokenBuf += ev.text;
+        this.actions.onTranscript("assistant", this.o55SpokenBuf);
+      } else if (ev.kind === "audio" && typeof ev.audio === "string" && ev.audio) {
+        try {
+          const samples = decodeFloat32Base64(ev.audio);
+          this.player.enqueueFloat32(samples, Number(ev.sample_rate) || 24000);
+        } catch {
+          // ignore
+        }
+      } else if (ev.kind === "listen") {
+        this.o55SpokenBuf = "";
+      }
+    }
+  }
+
   private handleRealtimeEvent(ev: Record<string, unknown>): void {
     const provider = this.settings.realtimeProvider;
+
+    // 0. ModelBest MiniCPM-o 5.5 FC Duplex
+    if (provider === "minicpm_o_5_5") {
+      this.handleMiniCpmO55Event(ev);
+      return;
+    }
 
     // 1. Google Gemini Live BidiGenerateContent
     if (provider === "gemini_live_1") {

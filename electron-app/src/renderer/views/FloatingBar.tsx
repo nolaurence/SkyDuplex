@@ -1,48 +1,111 @@
 import React, { useEffect, useRef, useState } from "react";
 import {
-  Badge,
-  Button,
-  Caption1,
-  Input,
-  Tooltip,
-  tokens,
-} from "@fluentui/react-components";
-import {
-  MicOffRegular,
-  MicRegular,
-  SendRegular,
-  SettingsRegular,
-  SparkleRegular,
-  StopRegular,
-} from "@fluentui/react-icons";
-import {
   DEFAULT_APP_SETTINGS,
   type AppSettings,
   type EngineState,
   type SidecarToClientMessage,
 } from "../../shared/protocol";
+import { MSIcons, MSStatusOrb, MSWaveform } from "../components/MSComponents";
 import { RealtimeVoiceManager } from "../realtime/manager";
 import { SidecarClient } from "../sidecar/client";
 
-const STATE_LABELS: Record<EngineState, { text: string; color: "informative" | "success" | "warning" | "danger" | "subtle" }> = {
-  idle: { text: "空闲", color: "subtle" },
-  listening: { text: "聆听中", color: "success" },
-  planning: { text: "规划中", color: "informative" },
-  acting: { text: "执行中", color: "informative" },
-  waiting_confirm: { text: "待确认", color: "warning" },
-  error: { text: "异常", color: "danger" },
-};
+interface PhaseDisplay {
+  label: string;
+  color: string;
+  tint: string;
+  border: string;
+  busy: boolean;
+}
 
-export function FloatingBar({ isDark }: { isDark: boolean }) {
+function resolvePhaseDisplay(
+  sidecarConnected: boolean,
+  engineState: EngineState,
+  voiceActive: boolean,
+  micLevel: number
+): PhaseDisplay {
+  if (!sidecarConnected) {
+    return {
+      label: "SYNC",
+      color: "var(--ms-amber)",
+      tint: "rgba(245, 158, 11, 0.14)",
+      border: "rgba(245, 158, 11, 0.55)",
+      busy: false,
+    };
+  }
+  if (engineState === "error") {
+    return {
+      label: "ERROR",
+      color: "var(--ms-rose)",
+      tint: "rgba(251, 113, 133, 0.15)",
+      border: "rgba(251, 113, 133, 0.65)",
+      busy: false,
+    };
+  }
+  if (engineState === "waiting_confirm") {
+    return {
+      label: "CONFIRM",
+      color: "var(--ms-amber)",
+      tint: "rgba(245, 158, 11, 0.16)",
+      border: "rgba(245, 158, 11, 0.72)",
+      busy: true,
+    };
+  }
+  if (engineState === "planning") {
+    return {
+      label: "PLANNING",
+      color: "var(--ms-indigo-hi)",
+      tint: "rgba(99, 102, 241, 0.16)",
+      border: "rgba(99, 102, 241, 0.72)",
+      busy: true,
+    };
+  }
+  if (engineState === "acting") {
+    return {
+      label: "ACTION",
+      color: "var(--ms-sky)",
+      tint: "rgba(34, 211, 238, 0.16)",
+      border: "rgba(34, 211, 238, 0.72)",
+      busy: true,
+    };
+  }
+  if (voiceActive) {
+    if (micLevel > 0.16) {
+      return {
+        label: "HEARING",
+        color: "var(--ms-sky)",
+        tint: "rgba(34, 211, 238, 0.16)",
+        border: "rgba(34, 211, 238, 0.72)",
+        busy: false,
+      };
+    }
+    return {
+      label: "LIVE",
+      color: "var(--ms-emerald)",
+      tint: "rgba(16, 185, 129, 0.15)",
+      border: "rgba(16, 185, 129, 0.68)",
+      busy: false,
+    };
+  }
+  return {
+    label: "PAUSED",
+    color: "var(--ms-muted)",
+    tint: "var(--ms-control-bg)",
+    border: "var(--ms-border)",
+    busy: false,
+  };
+}
+
+export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
   const [sidecarConnected, setSidecarConnected] = useState(false);
   const [engineState, setEngineState] = useState<EngineState>("idle");
-  const [summary, setSummary] = useState("正在连接 Python 桌面引擎...");
+  const [summary, setSummary] = useState("正在连接桌面引擎...");
   const [activeApp, setActiveApp] = useState<string | null>(null);
   const [activeTaskId, setActiveTaskId] = useState<string | null>(null);
   const [inputText, setInputText] = useState("");
+  const [inputFocused, setInputFocused] = useState(false);
   const [voiceActive, setVoiceActive] = useState(false);
-  const [voiceNote, setVoiceNote] = useState("AEC 语音待命");
+  const [voiceNote, setVoiceNote] = useState("");
   const [micLevel, setMicLevel] = useState(0);
 
   const sidecarRef = useRef<SidecarClient | null>(null);
@@ -65,7 +128,7 @@ export function FloatingBar({ isDark }: { isDark: boolean }) {
       dpiMode: cfg.dpiMode,
       safetyConfirmEnabled: cfg.safetyConfirmEnabled,
       dryRun: cfg.dryRun,
-      frameStreamEnabled: cfg.sendScreenFramesToRealtime && voiceActive,
+      frameStreamEnabled: cfg.sendScreenFramesToRealtime && (realtimeRef.current?.isActive ?? false),
       frameFps: cfg.frameFps,
     });
   };
@@ -101,18 +164,20 @@ export function FloatingBar({ isDark }: { isDark: boolean }) {
       onMicLevel: (lvl) => setMicLevel(lvl),
       onConnectionState: (st, detail) => {
         setVoiceActive(st === "connected" || st === "connecting");
-        setVoiceNote(detail || st);
+        setVoiceNote(detail || "");
         if (st === "error" && detail) {
           setSummary(detail);
+          setEngineState("error");
         }
         if (st === "connected") {
-          setEngineState((prev) => (prev === "idle" ? "listening" : prev));
+          setEngineState((prev) => (prev === "idle" || prev === "error" ? "listening" : prev));
           client.send({
             type: "session_config",
             frameStreamEnabled: settingsRef.current.sendScreenFramesToRealtime,
             frameFps: settingsRef.current.frameFps,
           });
         } else if (st === "disconnected") {
+          setEngineState((prev) => (prev === "listening" ? "idle" : prev));
           client.send({ type: "session_config", frameStreamEnabled: false });
         }
       },
@@ -122,10 +187,10 @@ export function FloatingBar({ isDark }: { isDark: boolean }) {
     const unsubConn = client.onConnectionChange((ok) => {
       setSidecarConnected(ok);
       if (ok) {
-        setSummary("Python Sidecar 已连接，可语音或输入指令");
+        setSummary("");
         syncConfigToSidecar(settingsRef.current);
       } else {
-        setSummary("正在重连 Python Sidecar...");
+        setSummary("正在重连 Python 桌面引擎...");
       }
     });
 
@@ -240,143 +305,130 @@ export function FloatingBar({ isDark }: { isDark: boolean }) {
     setActiveTaskId(null);
   };
 
-  const badgeInfo = STATE_LABELS[engineState] || STATE_LABELS.idle;
-  const isBusy = engineState === "planning" || engineState === "acting" || engineState === "waiting_confirm";
-
-  // 悬浮窗使用 Windows 11 原生 DWM Mica 材质：外层背景完全透明，仅保留极轻的层级着色
-  const subtleTint = isDark ? "rgba(255, 255, 255, 0.025)" : "rgba(255, 255, 255, 0.28)";
+  const phase = resolvePhaseDisplay(sidecarConnected, engineState, voiceActive, micLevel);
+  const hasText = inputText.trim().length > 0;
+  const statusLine = voiceActive ? voiceNote || summary : summary;
+  const showStatusStrip = Boolean(statusLine && (voiceActive || phase.busy || !sidecarConnected || engineState === "error"));
 
   return (
-    <div
-      style={{
-        height: "100%",
-        width: "100%",
-        background: subtleTint,
-        padding: "10px 14px 12px 14px",
-        display: "flex",
-        flexDirection: "column",
-        justifyContent: "space-between",
-        gap: 8,
-        boxSizing: "border-box",
-      }}
-    >
-      {/* 顶部拖拽状态栏 */}
-      <div
-        className="drag-region"
-        style={{
-          display: "flex",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 8,
-        }}
-      >
-        <div style={{ display: "flex", alignItems: "center", gap: 8, minWidth: 0 }}>
-          <SparkleRegular style={{ color: tokens.colorBrandForeground1, fontSize: 16 }} />
-          <Caption1 style={{ fontWeight: 600 }}>MiniSkydive</Caption1>
-          <Badge appearance="tint" color={badgeInfo.color} size="small">
-            {badgeInfo.text}
-          </Badge>
-          <Badge
-            appearance="outline"
-            color={sidecarConnected ? "success" : "danger"}
-            size="small"
-          >
-            {sidecarConnected ? "引擎已连" : "未连接"}
-          </Badge>
+    <div className="ms-bar-shell">
+      {/* 顶部细长毛玻璃状态胶囊（有实时转写 / 执行进度 / 错误时浮现） */}
+      {showStatusStrip && (
+        <div className="ms-status-strip drag-region" title={statusLine}>
+          <MSStatusOrb size={13} done={false} />
           {activeApp && (
-            <Caption1 style={{ color: tokens.colorNeutralForeground3, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              · {activeApp}
-            </Caption1>
+            <span style={{ color: "var(--ms-muted)", flexShrink: 0 }}>
+              {activeApp} ·
+            </span>
           )}
-        </div>
-        <Caption1
-          style={{
-            color: tokens.colorNeutralForeground3,
-            maxWidth: 260,
-            overflow: "hidden",
-            textOverflow: "ellipsis",
-            whiteSpace: "nowrap",
-          }}
-        >
-          {voiceActive ? voiceNote : summary}
-        </Caption1>
-      </div>
-
-      {/* 主交互控制行 */}
-      <form
-        onSubmit={handleSubmitText}
-        className="no-drag"
-        style={{ display: "flex", alignItems: "center", gap: 8 }}
-      >
-        <Tooltip content={voiceActive ? "关闭实时全双工语音" : `开启 AEC 全双工语音 (${settings.wakeHotkey})`} relationship="label">
-          <Button
-            appearance={voiceActive ? "primary" : "secondary"}
-            icon={voiceActive ? <MicRegular /> : <MicOffRegular />}
-            onClick={handleToggleVoice}
-          >
-            {voiceActive ? "聆听" : "语音"}
-          </Button>
-        </Tooltip>
-
-        {/* 实时 AEC 音量动态条 */}
-        {voiceActive && (
-          <div
+          <span
             style={{
-              width: 28,
-              height: 28,
-              display: "flex",
-              alignItems: "center",
-              justifyContent: "center",
-              gap: 2,
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              color: engineState === "error" ? "var(--ms-rose)" : "var(--ms-secondary)",
             }}
           >
-            {[0.5, 1.0, 0.7].map((mult, idx) => (
-              <div
-                key={idx}
-                style={{
-                  width: 4,
-                  height: Math.max(5, Math.min(24, Math.round(6 + micLevel * 20 * mult))),
-                  borderRadius: 2,
-                  background: tokens.colorBrandBackground,
-                  transition: "height 80ms linear",
-                }}
-              />
-            ))}
+            {statusLine}
+          </span>
+        </div>
+      )}
+
+      {/* 主 52px MiniSkydive 毛玻璃胶囊（靛蓝→青色渐变边框） */}
+      <div className={`ms-capsule-wrap drag-region ${voiceActive || inputFocused || phase.busy ? "is-active" : ""}`}>
+        <form onSubmit={handleSubmitText} className="ms-capsule-inner">
+          {/* 左侧：全双工语音开关状态胶囊（声波动画 + 阶段标签） */}
+          <button
+            type="button"
+            className="ms-phase-pill no-drag"
+            onClick={handleToggleVoice}
+            title={
+              voiceActive
+                ? `点击暂停全双工语音 (${settings.wakeHotkey})`
+                : `点击开启全双工语音 (${settings.wakeHotkey})`
+            }
+            style={{
+              background: phase.tint,
+              borderColor: phase.border,
+            }}
+          >
+            <span
+              className="ms-phase-circle"
+              style={{
+                background: voiceActive ? phase.tint : "var(--ms-control-bg)",
+              }}
+            >
+              {voiceActive ? (
+                <MSWaveform level={micLevel} color={phase.color} active={voiceActive} />
+              ) : (
+                <MSIcons.MicOff size={13} color="var(--ms-muted)" />
+              )}
+            </span>
+            <span className="ms-phase-label" style={{ color: phase.color }}>
+              {phase.label}
+            </span>
+          </button>
+
+          {/* 中间：极简无框输入框 */}
+          <input
+            className="ms-bar-input no-drag"
+            value={inputText}
+            onFocus={() => setInputFocused(true)}
+            onBlur={() => setInputFocused(false)}
+            onChange={(e) => setInputText(e.target.value)}
+            placeholder={
+              phase.busy
+                ? "执行中：输入纠偏指令，或直接开口..."
+                : "向 MiniSkydive 提问，或直接开口说话..."
+            }
+          />
+
+          {/* 主动作按钮：执行中显示红色 Stop 胶囊，有文本显示靛青渐变发送圆钮 */}
+          {phase.busy && !hasText ? (
+            <button
+              type="button"
+              className="ms-bar-stop no-drag"
+              onClick={handleAbort}
+              title={`停止当前任务 (${settings.abortHotkey})`}
+            >
+              <MSIcons.StopSquare size={9} color="#ffffff" />
+              <span>停止</span>
+            </button>
+          ) : hasText ? (
+            <button
+              type="submit"
+              className="ms-bar-send no-drag"
+              disabled={!sidecarConnected}
+              title={phase.busy ? "发送中途纠偏" : "发送任务指令"}
+            >
+              <MSIcons.SendArrow size={14} color="#ffffff" />
+            </button>
+          ) : null}
+
+          <span className="ms-bar-divider" />
+
+          {/* 右侧：紧凑圆形图标按钮 */}
+          <div className="no-drag" style={{ display: "flex", alignItems: "center", gap: 3 }}>
+            {!phase.busy && (
+              <button
+                type="button"
+                className="ms-icon-btn"
+                onClick={handleAbort}
+                title={`全局急停 (${settings.abortHotkey})`}
+              >
+                <MSIcons.StopSquare size={10} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="ms-icon-btn"
+              onClick={() => void window.skydiveBridge?.openSettingsWindow()}
+              title="设置（MiniCPM-o 5.5 / 执行大脑 / 本地模型）"
+            >
+              <MSIcons.Gear size={14} />
+            </button>
           </div>
-        )}
-
-        <Input
-          style={{ flex: 1 }}
-          value={inputText}
-          onChange={(_ev, data) => setInputText(data.value)}
-          placeholder={
-            isBusy
-              ? "任务执行中：输入纠偏指令（如“不对，点左边那个”）..."
-              : "说出或输入桌面指令（如“往下滚动”或“打开设置”）..."
-          }
-        />
-
-        <Tooltip content={isBusy ? "发送中途纠偏 (steer)" : "发送任务指令"} relationship="label">
-          <Button type="submit" appearance="primary" icon={<SendRegular />} disabled={!inputText.trim() || !sidecarConnected} />
-        </Tooltip>
-
-        <Tooltip content={`立即急停 (${settings.abortHotkey})`} relationship="label">
-          <Button
-            appearance={isBusy ? "primary" : "subtle"}
-            style={isBusy ? { background: tokens.colorPaletteRedBackground3 } : undefined}
-            icon={<StopRegular />}
-            onClick={handleAbort}
-          />
-        </Tooltip>
-
-        <Tooltip content="设置（Antigravity 登录 / Realtime API / 本地模型下载）" relationship="label">
-          <Button
-            appearance="subtle"
-            icon={<SettingsRegular />}
-            onClick={() => void window.skydiveBridge?.openSettingsWindow()}
-          />
-        </Tooltip>
-      </form>
+        </form>
+      </div>
     </div>
   );
 }

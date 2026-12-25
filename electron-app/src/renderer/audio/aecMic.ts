@@ -1,13 +1,35 @@
 /**
- * Chromium 原生 AEC 回声消除麦克风采集与低延迟 PCM16 语音播放器
+ * Chromium 原生 AEC 回声消除麦克风采集与低延迟 PCM16 / Float32 语音播放器
  * 强制开启 echoCancellation / noiseSuppression / autoGainControl，避免外放语音误触发自我打断。
  */
 
 export interface MicCaptureCallbacks {
   onPcmChunk: (pcm16: Int16Array, sampleRate: number) => void;
+  onFloat32Chunk?: (pcmF32: Float32Array, sampleRate: number) => void;
   onLevel?: (rms: number) => void;
   onSpeechStart?: () => void;
   onError?: (err: string) => void;
+}
+
+export function resampleFloat32(
+  input: Float32Array,
+  srcRate: number,
+  dstRate: number
+): Float32Array {
+  if (srcRate === dstRate) {
+    return new Float32Array(input);
+  }
+  const ratio = srcRate / dstRate;
+  const outLen = Math.max(1, Math.round(input.length / ratio));
+  const out = new Float32Array(outLen);
+  for (let i = 0; i < outLen; i++) {
+    const pos = i * ratio;
+    const idx = Math.min(input.length - 1, Math.floor(pos));
+    const next = Math.min(input.length - 1, idx + 1);
+    const frac = pos - idx;
+    out[i] = input[idx] + (input[next] - input[idx]) * frac;
+  }
+  return out;
 }
 
 export function downsampleFloat32ToInt16(
@@ -15,27 +37,16 @@ export function downsampleFloat32ToInt16(
   srcRate: number,
   dstRate: number
 ): Int16Array {
-  if (srcRate === dstRate) {
-    const out = new Int16Array(input.length);
-    for (let i = 0; i < input.length; i++) {
-      const s = Math.max(-1, Math.min(1, input[i]));
-      out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
-    }
-    return out;
-  }
-  const ratio = srcRate / dstRate;
-  const outLen = Math.max(1, Math.round(input.length / ratio));
-  const out = new Int16Array(outLen);
-  for (let i = 0; i < outLen; i++) {
-    const idx = Math.min(input.length - 1, Math.floor(i * ratio));
-    const s = Math.max(-1, Math.min(1, input[idx]));
+  const f32 = resampleFloat32(input, srcRate, dstRate);
+  const out = new Int16Array(f32.length);
+  for (let i = 0; i < f32.length; i++) {
+    const s = Math.max(-1, Math.min(1, f32[i]));
     out[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
   }
   return out;
 }
 
-export function int16ToBase64(pcm: Int16Array): string {
-  const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+function bytesToBase64(bytes: Uint8Array): string {
   let binary = "";
   const chunk = 0x8000;
   for (let i = 0; i < bytes.length; i += chunk) {
@@ -44,13 +55,46 @@ export function int16ToBase64(pcm: Int16Array): string {
   return btoa(binary);
 }
 
+export function int16ToBase64(pcm: Int16Array): string {
+  const bytes = new Uint8Array(pcm.buffer, pcm.byteOffset, pcm.byteLength);
+  return bytesToBase64(bytes);
+}
+
 export function base64ToInt16(b64: string): Int16Array {
-  const binary = atob(b64);
+  const raw = b64.includes(",") ? b64.slice(b64.indexOf(",") + 1) : b64;
+  const binary = atob(raw);
   const bytes = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) {
     bytes[i] = binary.charCodeAt(i);
   }
   return new Int16Array(bytes.buffer);
+}
+
+/** 编码为无文件头小端 Float32 PCM Base64（MiniCPM-o 5.5 实时协议要求） */
+export function encodeFloat32Base64(samples: Float32Array): string {
+  const buf = new ArrayBuffer(samples.length * 4);
+  const view = new DataView(buf);
+  for (let i = 0; i < samples.length; i++) {
+    view.setFloat32(i * 4, Math.max(-1, Math.min(1, samples[i])), true);
+  }
+  return bytesToBase64(new Uint8Array(buf));
+}
+
+/** 解码小端 Float32 PCM Base64（MiniCPM-o 5.5 24kHz 下行音频） */
+export function decodeFloat32Base64(b64: string): Float32Array {
+  const raw = b64.includes(",") ? b64.slice(b64.indexOf(",") + 1) : b64;
+  const binary = atob(raw);
+  const usable = binary.length - (binary.length % 4);
+  const bytes = new Uint8Array(usable);
+  for (let i = 0; i < usable; i++) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  const view = new DataView(bytes.buffer);
+  const out = new Float32Array(usable / 4);
+  for (let i = 0; i < out.length; i++) {
+    out[i] = view.getFloat32(i * 4, true);
+  }
+  return out;
 }
 
 export class AecMicrophoneCapture {
@@ -123,7 +167,15 @@ export class AecMicrophoneCapture {
           this.speaking = false;
         }
 
-        const pcm16 = downsampleFloat32ToInt16(input, this.ctx.sampleRate, this.targetRate);
+        const f32 = resampleFloat32(input, this.ctx.sampleRate, this.targetRate);
+        if (callbacks.onFloat32Chunk) {
+          callbacks.onFloat32Chunk(f32, this.targetRate);
+        }
+        const pcm16 = new Int16Array(f32.length);
+        for (let i = 0; i < f32.length; i++) {
+          const s = Math.max(-1, Math.min(1, f32[i]));
+          pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7fff;
+        }
         callbacks.onPcmChunk(pcm16, this.targetRate);
       };
 
@@ -159,7 +211,7 @@ export class AecMicrophoneCapture {
   }
 }
 
-/** 可随时打断清空的流式 PCM16 语音输出播放器 */
+/** 可随时打断清空的流式 PCM16 / Float32 语音输出播放器 */
 export class PcmAudioPlayer {
   private ctx: AudioContext | null = null;
   private nextStart = 0;
@@ -180,20 +232,17 @@ export class PcmAudioPlayer {
     return this.ctx;
   }
 
-  enqueuePcm16(pcm16: Int16Array, sampleRate = 24000): void {
-    if (pcm16.length === 0) return;
-    const ctx = this.ensureContext(sampleRate);
-    const buf = ctx.createBuffer(1, pcm16.length, sampleRate);
-    const ch = buf.getChannelData(0);
-    for (let i = 0; i < pcm16.length; i++) {
-      ch[i] = pcm16[i] / 32768;
-    }
+  enqueueFloat32(samples: Float32Array, sampleRate = 24000): void {
+    if (samples.length === 0) return;
+    const rate = Number(sampleRate) >= 8000 ? Number(sampleRate) : 24000;
+    const ctx = this.ensureContext(rate);
+    const buf = ctx.createBuffer(1, samples.length, rate);
+    buf.getChannelData(0).set(samples);
     const src = ctx.createBufferSource();
     src.buffer = buf;
     src.connect(ctx.destination);
 
     const now = ctx.currentTime;
-    // Use 40ms jitter buffer when starting a new playback burst to prevent micro-stutters
     const startAt = this.nextStart > now + 0.005 ? this.nextStart : now + 0.04;
     src.start(startAt);
     this.nextStart = startAt + buf.duration;
@@ -201,6 +250,15 @@ export class PcmAudioPlayer {
     src.onended = () => {
       this.scheduled = this.scheduled.filter((n) => n !== src);
     };
+  }
+
+  enqueuePcm16(pcm16: Int16Array, sampleRate = 24000): void {
+    if (pcm16.length === 0) return;
+    const f32 = new Float32Array(pcm16.length);
+    for (let i = 0; i < pcm16.length; i++) {
+      f32[i] = pcm16[i] / 32768;
+    }
+    this.enqueueFloat32(f32, sampleRate);
   }
 
   /** 用户打断（barge-in）或急停时立即掐断未播完的外放语音 */

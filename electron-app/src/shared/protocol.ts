@@ -263,6 +263,7 @@ export interface LocalModelsResponse {
 // -------------------- Realtime Foreground Config --------------------
 
 export type RealtimeProviderId =
+  | "minicpm_o_5_5"
   | "qwen_omni_realtime"
   | "glm_realtime"
   | "openai_realtime"
@@ -348,9 +349,9 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   virtualCursor: true,
   safetyConfirmEnabled: true,
   dryRun: false,
-  realtimeProvider: "qwen_omni_realtime",
-  realtimeEndpoint: "wss://dashscope.aliyuncs.com/api-ws/v1/realtime",
-  realtimeModel: "qwen-omni-turbo-realtime",
+  realtimeProvider: "minicpm_o_5_5",
+  realtimeEndpoint: "https://api.modelbest.cn/v1",
+  realtimeModel: "MiniCPM-o-5.5",
   realtimeApiKey: "",
   realtimeVoice: "Cherry",
   sendScreenFramesToRealtime: true,

@@ -1,3 +1,74 @@
+/* MiniSkydive Adaptive Design System (MSDesign Light/Dark Material + Indigo/Cyan/Emerald Spectrum) */
+
+:root,
+[data-theme="dark"] {
+  --ms-win-bg: #151820;
+  --ms-sidebar-bg: #1a1e28;
+  --ms-card-bg: #222733;
+  --ms-card-elevated: #292e39;
+  --ms-bar-bg: rgba(20, 24, 33, 0.88);
+  --ms-bar-bg-hover: rgba(26, 31, 43, 0.92);
+  --ms-caption-bg: rgba(18, 22, 30, 0.88);
+  --ms-field-bg: #181d27;
+  --ms-control-bg: rgba(255, 255, 255, 0.075);
+  --ms-control-hover: rgba(255, 255, 255, 0.125);
+  --ms-selected-bg: rgba(99, 102, 241, 0.2);
+  --ms-fg: #f8fafc;
+  --ms-secondary: #dce4f1;
+  --ms-muted: #93a1b8;
+  --ms-border: rgba(255, 255, 255, 0.11);
+  --ms-line: rgba(255, 255, 255, 0.075);
+  --ms-switch-off: rgba(255, 255, 255, 0.18);
+
+  --ms-indigo: #6366f1;
+  --ms-indigo-hi: #818cf8;
+  --ms-sky: #22d3ee;
+  --ms-emerald: #10b981;
+  --ms-amber: #f59e0b;
+  --ms-rose: #fb7185;
+
+  --ms-shadow-bar: 0 10px 28px rgba(0, 0, 0, 0.42), 0 2px 8px rgba(0, 0, 0, 0.25);
+  --ms-shadow-card: 0 2px 10px rgba(0, 0, 0, 0.18);
+  --ms-shadow-pill: 0 8px 22px rgba(0, 0, 0, 0.34);
+}
+
+[data-theme="light"] {
+  --ms-win-bg: #f5f7fb;
+  --ms-sidebar-bg: #edf2fa;
+  --ms-card-bg: #ffffff;
+  --ms-card-elevated: #f8fbff;
+  --ms-bar-bg: rgba(252, 254, 255, 0.9);
+  --ms-bar-bg-hover: rgba(255, 255, 255, 0.96);
+  --ms-caption-bg: rgba(252, 254, 255, 0.92);
+  --ms-field-bg: #f4f8fe;
+  --ms-control-bg: rgba(15, 23, 42, 0.055);
+  --ms-control-hover: rgba(15, 23, 42, 0.1);
+  --ms-selected-bg: rgba(79, 70, 229, 0.12);
+  --ms-fg: #1f3249;
+  --ms-secondary: #47607d;
+  --ms-muted: #647892;
+  --ms-border: #d9e3f1;
+  --ms-line: #e6edf8;
+  --ms-switch-off: #c6cdd7;
+
+  --ms-indigo: #4f46e5;
+  --ms-indigo-hi: #6366f1;
+  --ms-sky: #06b6d4;
+  --ms-emerald: #059669;
+  --ms-amber: #d97706;
+  --ms-rose: #e11d48;
+
+  --ms-shadow-bar: 0 10px 28px rgba(15, 23, 42, 0.15), 0 2px 6px rgba(15, 23, 42, 0.08);
+  --ms-shadow-card: 0 1px 3px rgba(15, 23, 42, 0.05);
+  --ms-shadow-pill: 0 8px 24px rgba(15, 23, 42, 0.14);
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
 html,
 body,
 #root {
@@ -5,10 +76,25 @@ body,
   padding: 0;
   width: 100%;
   height: 100%;
-  font-family: "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Segoe UI Variable", "Segoe UI", "Microsoft YaHei UI", sans-serif;
+  font-size: 13px;
+  line-height: 1.45;
+  color: var(--ms-fg);
   background: transparent;
   overflow: hidden;
   user-select: none;
+  -webkit-font-smoothing: antialiased;
+}
+
+.ms-root {
+  width: 100%;
+  height: 100%;
+  color: var(--ms-fg);
+  background: transparent;
+}
+
+.ms-mono {
+  font-family: "SF Mono", ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
 }
 
 .drag-region {
@@ -19,58 +105,731 @@ body,
   -webkit-app-region: no-drag;
 }
 
-/* Windows 11 原生 Mica 窗口内半透明卡片层（与 Win11 系统设置一致） */
-.mica-surface-dark .fui-Card {
-  background-color: rgba(255, 255, 255, 0.048) !important;
-  border: 1px solid rgba(255, 255, 255, 0.075) !important;
-  box-shadow: none !important;
+/* ==================== Floating Companion Capsule Bar ==================== */
+
+.ms-bar-shell {
+  width: 100%;
+  height: 100%;
+  padding: 6px 14px 14px 14px;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 6px;
 }
 
-.mica-surface-light .fui-Card {
-  background-color: rgba(255, 255, 255, 0.66) !important;
-  border: 1px solid rgba(0, 0, 0, 0.065) !important;
-  box-shadow: none !important;
+.ms-status-strip {
+  max-width: 560px;
+  padding: 4px 12px;
+  border-radius: 999px;
+  background: var(--ms-caption-bg);
+  border: 1px solid var(--ms-border);
+  backdrop-filter: blur(20px);
+  -webkit-backdrop-filter: blur(20px);
+  box-shadow: var(--ms-shadow-pill);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--ms-secondary);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
 }
 
-.mica-titlebar {
-  height: 36px;
-  padding: 0 140px 0 16px;
+.ms-capsule-wrap {
+  position: relative;
+  width: 100%;
+  max-width: 588px;
+  height: 52px;
+  border-radius: 999px;
+  padding: 1.5px;
+  background: linear-gradient(135deg, rgba(99, 102, 241, 0.72), rgba(34, 211, 238, 0.62));
+  box-shadow: var(--ms-shadow-bar);
+  transition: background 180ms ease, box-shadow 180ms ease;
+}
+
+.ms-capsule-wrap.is-active {
+  padding: 1.8px;
+  background: linear-gradient(135deg, var(--ms-sky), var(--ms-indigo));
+  box-shadow: var(--ms-shadow-bar), 0 0 0 1px rgba(34, 211, 238, 0.2);
+}
+
+.ms-capsule-inner {
+  width: 100%;
+  height: 100%;
+  border-radius: 999px;
+  background: var(--ms-bar-bg);
+  backdrop-filter: blur(26px) saturate(150%);
+  -webkit-backdrop-filter: blur(26px) saturate(150%);
+  padding: 0 9px;
   display: flex;
   align-items: center;
-  gap: 8px;
-  flex-shrink: 0;
-  box-sizing: border-box;
+  gap: 10px;
 }
 
-.win-settings-scroll {
+.ms-phase-pill {
+  height: 36px;
+  padding: 0 10px 0 3px;
+  border-radius: 999px;
+  border: 1.2px solid transparent;
+  background: var(--ms-control-bg);
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 150ms ease, border-color 150ms ease, transform 120ms ease;
+}
+
+.ms-phase-pill:hover {
+  filter: brightness(1.08);
+}
+
+.ms-phase-pill:active {
+  transform: scale(0.97);
+}
+
+.ms-phase-circle {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.ms-phase-label {
+  font-family: "SF Mono", ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.ms-bar-input {
+  flex: 1;
+  min-width: 0;
+  height: 34px;
+  border: none;
+  outline: none;
+  background: transparent;
+  color: var(--ms-fg);
+  font-family: inherit;
+  font-size: 13.5px;
+  user-select: text;
+}
+
+.ms-bar-input::placeholder {
+  color: var(--ms-muted);
+}
+
+.ms-bar-divider {
+  width: 1px;
+  height: 20px;
+  background: var(--ms-border);
+  flex-shrink: 0;
+}
+
+.ms-bar-send {
+  width: 30px;
+  height: 30px;
+  border-radius: 999px;
+  border: none;
+  background: linear-gradient(135deg, var(--ms-indigo), var(--ms-sky));
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: opacity 150ms ease, transform 120ms ease;
+}
+
+.ms-bar-send:hover {
+  opacity: 0.92;
+}
+
+.ms-bar-send:active {
+  transform: scale(0.94);
+}
+
+.ms-bar-send:disabled {
+  opacity: 0.35;
+  cursor: not-allowed;
+}
+
+.ms-bar-stop {
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 999px;
+  border: none;
+  background: var(--ms-rose);
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: opacity 150ms ease, transform 120ms ease;
+}
+
+.ms-bar-stop:hover {
+  opacity: 0.9;
+}
+
+.ms-bar-stop:active {
+  transform: scale(0.96);
+}
+
+.ms-icon-btn {
+  width: 28px;
+  height: 28px;
+  border-radius: 999px;
+  border: none;
+  background: transparent;
+  color: var(--ms-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.ms-icon-btn:hover {
+  background: var(--ms-control-bg);
+  color: var(--ms-fg);
+}
+
+.ms-icon-btn.is-active {
+  background: var(--ms-selected-bg);
+  color: var(--ms-indigo);
+}
+
+/* ==================== Settings Split Window ==================== */
+
+.ms-settings-window {
+  width: 100%;
+  height: 100%;
+  display: flex;
+  background: var(--ms-win-bg);
+  color: var(--ms-fg);
+  overflow: hidden;
+}
+
+.ms-sidebar {
+  width: 214px;
+  flex-shrink: 0;
+  background: var(--ms-sidebar-bg);
+  border-right: 1px solid var(--ms-line);
+  display: flex;
+  flex-direction: column;
+  padding: 12px 10px 14px 10px;
+}
+
+.ms-sidebar-top-drag {
+  height: 26px;
+  flex-shrink: 0;
+}
+
+.ms-brand-header {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 4px 10px 14px 10px;
+}
+
+.ms-nav-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  flex: 1;
+}
+
+.ms-nav-item {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--ms-secondary);
+  border-radius: 8px;
+  padding: 7px 10px;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  font-family: inherit;
+  font-size: 13px;
+  font-weight: 500;
+  cursor: pointer;
+  text-align: left;
+  transition: background 140ms ease, color 140ms ease;
+}
+
+.ms-nav-item:hover {
+  background: var(--ms-control-bg);
+  color: var(--ms-fg);
+}
+
+.ms-nav-item.is-selected {
+  background: var(--ms-selected-bg);
+  color: var(--ms-fg);
+  font-weight: 600;
+}
+
+.ms-nav-icon-badge {
+  width: 22px;
+  height: 22px;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: #ffffff;
+  flex-shrink: 0;
+}
+
+.ms-sidebar-footer {
+  padding: 10px 8px 0 8px;
+  border-top: 1px solid var(--ms-line);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ms-detail-pane {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--ms-win-bg);
+}
+
+.ms-detail-header {
+  height: 56px;
+  padding: 0 24px;
+  border-bottom: 1px solid var(--ms-line);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+}
+
+.ms-detail-header.is-win {
+  padding-right: 148px;
+}
+
+.ms-detail-scroll {
   flex: 1;
   min-height: 0;
   overflow-y: auto;
-  box-sizing: border-box;
+  padding: 18px 24px 28px 24px;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
 }
 
-/* Windows 11 风格细滚动条 */
-.win-settings-scroll::-webkit-scrollbar {
-  width: 8px;
+.ms-detail-scroll::-webkit-scrollbar {
+  width: 7px;
 }
 
-.win-settings-scroll::-webkit-scrollbar-track {
+.ms-detail-scroll::-webkit-scrollbar-track {
   background: transparent;
 }
 
-.win-settings-scroll::-webkit-scrollbar-thumb {
-  background: rgba(128, 128, 128, 0.35);
+.ms-detail-scroll::-webkit-scrollbar-thumb {
+  background: rgba(128, 138, 156, 0.32);
   border-radius: 4px;
 }
 
-.win-settings-scroll::-webkit-scrollbar-thumb:hover {
-  background: rgba(128, 128, 128, 0.55);
+.ms-detail-scroll::-webkit-scrollbar-thumb:hover {
+  background: rgba(128, 138, 156, 0.52);
 }
 
+/* ==================== Grouped Form Cards & Primitives ==================== */
+
+.ms-group {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.ms-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 0 4px;
+  gap: 8px;
+}
+
+.ms-group-title {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--ms-muted);
+  letter-spacing: 0.02em;
+}
+
+.ms-group-card {
+  background: var(--ms-card-bg);
+  border: 1px solid var(--ms-border);
+  border-radius: 12px;
+  box-shadow: var(--ms-shadow-card);
+  overflow: hidden;
+}
+
+.ms-group-body {
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ms-row {
+  padding: 11px 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+}
+
+.ms-row + .ms-row {
+  border-top: 1px solid var(--ms-line);
+}
+
+.ms-row-col {
+  padding: 12px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ms-row-col + .ms-row-col,
+.ms-row + .ms-row-col,
+.ms-row-col + .ms-row {
+  border-top: 1px solid var(--ms-line);
+}
+
+.ms-field {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.ms-field-label {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--ms-secondary);
+}
+
+.ms-field-hint {
+  font-size: 11.5px;
+  color: var(--ms-muted);
+  line-height: 1.45;
+}
+
+.ms-input,
+.ms-select {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px;
+  border-radius: 8px;
+  border: 1px solid var(--ms-border);
+  background: var(--ms-field-bg);
+  color: var(--ms-fg);
+  font-family: inherit;
+  font-size: 12.5px;
+  outline: none;
+  user-select: text;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.ms-input:focus,
+.ms-select:focus {
+  border-color: var(--ms-indigo);
+  box-shadow: 0 0 0 2.5px rgba(99, 102, 241, 0.22);
+}
+
+.ms-input:disabled,
+.ms-select:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.ms-input.is-mono {
+  font-family: "SF Mono", ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
+  font-size: 12px;
+}
+
+.ms-select {
+  cursor: pointer;
+  appearance: auto;
+}
+
+/* Buttons matching MSPrimaryButtonStyle & MSSecondaryButtonStyle */
+.ms-btn {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 8px;
+  border: 1px solid transparent;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: opacity 140ms ease, background 140ms ease, border-color 140ms ease, transform 100ms ease;
+}
+
+.ms-btn:active:not(:disabled) {
+  transform: scale(0.98);
+}
+
+.ms-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.ms-btn-primary {
+  background: linear-gradient(135deg, var(--ms-indigo), var(--ms-sky));
+  color: #ffffff;
+}
+
+.ms-btn-primary:hover:not(:disabled) {
+  opacity: 0.92;
+}
+
+.ms-btn-secondary {
+  background: var(--ms-control-bg);
+  border-color: var(--ms-border);
+  color: var(--ms-fg);
+  font-weight: 500;
+}
+
+.ms-btn-secondary:hover:not(:disabled) {
+  background: var(--ms-control-hover);
+}
+
+.ms-btn-danger {
+  background: var(--ms-rose);
+  color: #ffffff;
+}
+
+.ms-btn-danger:hover:not(:disabled) {
+  opacity: 0.9;
+}
+
+.ms-btn-ghost {
+  background: transparent;
+  color: var(--ms-secondary);
+  font-weight: 500;
+}
+
+.ms-btn-ghost:hover:not(:disabled) {
+  background: var(--ms-control-bg);
+  color: var(--ms-fg);
+}
+
+/* IndigoSwitchStyle */
+.ms-switch-wrap {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  cursor: pointer;
+}
+
+.ms-switch-track {
+  width: 36px;
+  height: 20px;
+  border-radius: 999px;
+  background: var(--ms-switch-off);
+  padding: 2px;
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  border: none;
+  cursor: pointer;
+  transition: background 180ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ms-switch-track.is-on {
+  background: var(--ms-indigo);
+}
+
+.ms-switch-knob {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
+  transform: translateX(0);
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ms-switch-track.is-on .ms-switch-knob {
+  transform: translateX(16px);
+}
+
+/* Segmented Control */
+.ms-segmented {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 9px;
+  background: var(--ms-field-bg);
+  border: 1px solid var(--ms-border);
+  gap: 2px;
+}
+
+.ms-segmented-item {
+  border: none;
+  background: transparent;
+  color: var(--ms-secondary);
+  border-radius: 7px;
+  padding: 5px 12px;
+  font-family: inherit;
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 140ms ease, color 140ms ease, box-shadow 140ms ease;
+}
+
+.ms-segmented-item.is-active {
+  background: var(--ms-card-bg);
+  color: var(--ms-fg);
+  font-weight: 600;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.16);
+}
+
+/* Badges */
+.ms-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 20px;
+  padding: 0 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.ms-badge-indigo {
+  background: rgba(99, 102, 241, 0.16);
+  color: var(--ms-indigo-hi);
+}
+
+.ms-badge-sky {
+  background: rgba(34, 211, 238, 0.16);
+  color: var(--ms-sky);
+}
+
+.ms-badge-emerald {
+  background: rgba(16, 185, 129, 0.16);
+  color: var(--ms-emerald);
+}
+
+.ms-badge-amber {
+  background: rgba(245, 158, 11, 0.16);
+  color: var(--ms-amber);
+}
+
+.ms-badge-rose {
+  background: rgba(251, 113, 133, 0.16);
+  color: var(--ms-rose);
+}
+
+.ms-badge-neutral {
+  background: var(--ms-control-bg);
+  color: var(--ms-secondary);
+  border: 1px solid var(--ms-line);
+}
+
+/* Banners */
+.ms-banner {
+  padding: 10px 13px;
+  border-radius: 10px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  border: 1px solid transparent;
+  user-select: text;
+}
+
+.ms-banner-success {
+  background: rgba(16, 185, 129, 0.13);
+  border-color: rgba(16, 185, 129, 0.3);
+  color: var(--ms-emerald);
+}
+
+.ms-banner-info {
+  background: rgba(99, 102, 241, 0.12);
+  border-color: rgba(99, 102, 241, 0.28);
+  color: var(--ms-secondary);
+}
+
+.ms-banner-warning {
+  background: rgba(245, 158, 11, 0.13);
+  border-color: rgba(245, 158, 11, 0.32);
+  color: var(--ms-amber);
+}
+
+.ms-banner-error {
+  background: rgba(251, 113, 133, 0.13);
+  border-color: rgba(251, 113, 133, 0.34);
+  color: var(--ms-rose);
+}
+
+/* Progress Bar */
+.ms-progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ms-control-bg);
+  overflow: hidden;
+}
+
+.ms-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, var(--ms-indigo), var(--ms-sky));
+  transition: width 180ms ease;
+}
+
+/* Confirm Dialog */
+.ms-confirm-window {
+  width: 100%;
+  height: 100%;
+  background: var(--ms-win-bg);
+  color: var(--ms-fg);
+  display: flex;
+  flex-direction: column;
+}
+
+.ms-confirm-titlebar {
+  height: 38px;
+  padding: 0 16px;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 1px solid var(--ms-line);
+  flex-shrink: 0;
+}
+
+/* Animations */
 @keyframes cursorRipple {
   0% {
     transform: translate(-50%, -50%) scale(0.4);
-    opacity: 0.9;
+    opacity: 0.92;
   }
   100% {
     transform: translate(-50%, -50%) scale(2.2);
@@ -80,4 +839,17 @@ body,
 
 .cursor-ripple {
   animation: cursorRipple 0.65s ease-out forwards;
+}
+
+@keyframes msSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.ms-spin {
+  animation: msSpin 0.9s linear infinite;
 }
