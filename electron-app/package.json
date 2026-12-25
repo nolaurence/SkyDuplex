@@ -12,6 +12,7 @@
     "build": "npm run build:main && npm run build:renderer",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.main.json --noEmit",
     "start": "npm run build && electron .",
+    "dist:mac": "npm run build && electron-builder --mac dmg --arm64 --publish never -c.electronDist=node_modules/electron/dist -c.mac.identity=null",
     "dist:nsis": "npm run build && electron-builder --win nsis --x64 --publish never"
   },
   "build": {
@@ -19,6 +20,7 @@
     "productName": "SkyDuplex",
     "asar": true,
     "npmRebuild": false,
+    "afterPack": "scripts/afterPack.cjs",
     "directories": {
       "output": "release",
       "buildResources": "build"
@@ -47,6 +49,30 @@
         "to": "backend/pyproject.toml"
       }
     ],
+    "mac": {
+      "category": "public.app-category.productivity",
+      "icon": "build/icon.icns",
+      "hardenedRuntime": false,
+      "gatekeeperAssess": false,
+      "target": [
+        {
+          "target": "dmg",
+          "arch": [
+            "arm64"
+          ]
+        }
+      ],
+      "artifactName": "SkyDuplex-${version}-${arch}.${ext}",
+      "extendInfo": {
+        "NSScreenCaptureUsageDescription": "SkyDuplex 需要屏幕录制权限以观察屏幕上下文并校验桌面操作。",
+        "NSMicrophoneUsageDescription": "SkyDuplex 需要麦克风权限以进行全双工实时语音交互。",
+        "NSAppleEventsUsageDescription": "SkyDuplex 需要 Apple Events 权限以启动和协调 macOS 应用。",
+        "NSAccessibilityUsageDescription": "SkyDuplex 需要辅助功能权限以执行点击、滚动与键盘输入操作。"
+      }
+    },
+    "dmg": {
+      "title": "SkyDuplex ${version}"
+    },
     "win": {
       "target": [
         {

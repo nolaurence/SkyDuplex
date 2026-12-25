@@ -1,5 +1,6 @@
 import { ChildProcess, spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import type { SidecarHealth } from "../shared/protocol";
 
@@ -60,10 +61,14 @@ export class SidecarManager {
     if (envPython && fs.existsSync(envPython)) {
       return envPython;
     }
+    const home = os.homedir();
     const candidates = [
       path.join(this.repoRoot, ".venv", "Scripts", "python.exe"),
       path.join(this.repoRoot, ".venv", "bin", "python"),
+      path.join(home, ".skyduplex", ".venv", "bin", "python"),
+      path.join(home, "projects", "SkyDuplex", ".venv", "bin", "python"),
       process.env.CONDA_PREFIX ? path.join(process.env.CONDA_PREFIX, "python.exe") : "",
+      process.env.CONDA_PREFIX ? path.join(process.env.CONDA_PREFIX, "bin", "python") : "",
       process.env.USERPROFILE
         ? path.join(process.env.USERPROFILE, "miniforge3", "envs", "py312", "python.exe")
         : "",
@@ -73,6 +78,9 @@ export class SidecarManager {
       process.env.USERPROFILE
         ? path.join(process.env.USERPROFILE, "anaconda3", "envs", "py312", "python.exe")
         : "",
+      ...(process.platform === "darwin"
+        ? ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"]
+        : []),
     ].filter(Boolean);
 
     for (const cand of candidates) {
@@ -130,8 +138,18 @@ export class SidecarManager {
         : backendSrc
       : existingPyPath;
 
+    const home = os.homedir();
+    const extraMacPath =
+      process.platform === "darwin"
+        ? `/opt/homebrew/bin:/usr/local/bin:${path.join(home, ".local", "bin")}`
+        : "";
+    const mergedPath = extraMacPath
+      ? `${extraMacPath}:${process.env.PATH || "/usr/bin:/bin:/usr/sbin:/sbin"}`
+      : process.env.PATH;
+
     const env: NodeJS.ProcessEnv = {
       ...process.env,
+      ...(mergedPath ? { PATH: mergedPath } : {}),
       PYTHONUTF8: "1",
       PYTHONIOENCODING: "utf-8",
       ...(pythonPath ? { PYTHONPATH: pythonPath } : {}),
