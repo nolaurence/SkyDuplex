@@ -1221,6 +1221,18 @@ class SkyDiveRuntime:
                     if evicted_fast:
                         st = self.memory.stats()
                         self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
+                    # Mid-task image pruning for public WAN APIs without a local image-dedup proxy:
+                    # keep only the latest 2 inline screenshots so TTFT stays flat across multi-step tasks.
+                    llm_url_step = getattr(getattr(self.llm, "cfg", None), "base_url", "") or ""
+                    is_wan_step = bool(llm_url_step) and not llm_url_step.startswith(
+                        ("http://127.0.0.1", "http://localhost", "http://[::1]")
+                    )
+                    if (
+                        is_wan_step
+                        and not getattr(self.llm, "_dedup_enabled", False)
+                        and self.memory.stats()["attached_images"] > 2
+                    ):
+                        self.memory.prune_old_images(keep_recent_frames=2)
                     action_messages = self.memory.messages()
 
                 step_t0 = time.perf_counter()
@@ -1448,6 +1460,12 @@ class SkyDiveRuntime:
 
                 decode_ms_val = getattr(self.llm, "last_decode_ms", None)
                 exec_ms_val = sum(float(r.elapsed_ms or 0.0) for r in step_results)
+                prompt_tok = int(fast_usage.get("prompt_tokens") or 0)
+                cached_tok = int(
+                    fast_usage.get("prompt_cache_hit_tokens")
+                    or (fast_usage.get("prompt_tokens_details") or {}).get("cached_tokens")
+                    or 0
+                )
                 step_latency: dict[str, Any] = {
                     "step": step,
                     "ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
@@ -1456,8 +1474,21 @@ class SkyDiveRuntime:
                     "settle_ms": round(settle_ms_actual, 1),
                     "capture_ms": round(capture_ms_actual, 1),
                     "total_step_ms": round((time.perf_counter() - step_t0) * 1000.0, 1),
+                    "prompt_tokens": prompt_tok or None,
+                    "cached_tokens": cached_tok or None,
                 }
                 self._last_step_latency = step_latency
+                if not proactive_watch and not early_partial:
+                    cache_part = f" cache={cached_tok}/{prompt_tok}" if prompt_tok else ""
+                    ttft_str = f"{step_latency['ttft_ms']:.0f}ms" if step_latency["ttft_ms"] is not None else "-"
+                    dec_str = f"{step_latency['decode_ms']:.0f}ms" if step_latency["decode_ms"] is not None else "-"
+                    print(
+                        f"[LATENCY] step={step} ttft={ttft_str} decode={dec_str} "
+                        f"exec={step_latency['exec_ms']:.0f}ms settle={step_latency['settle_ms']:.0f}ms "
+                        f"cap={step_latency['capture_ms']:.0f}ms total={step_latency['total_step_ms']:.0f}ms"
+                        f"{cache_part} raw={raw_action_text.splitlines()[0][:64]!r}",
+                        flush=True,
+                    )
 
                 step_signature = "|".join(r.command.raw.strip().lower() for r in step_results)
                 if is_pure_wait:

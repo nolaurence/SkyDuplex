@@ -202,6 +202,41 @@ def check_macos_permissions() -> dict[str, Any]:
     return info
 
 
+def get_macos_active_app_name() -> str:
+    """Return the localized name of the frontmost macOS application (<1ms in-process)."""
+    if sys.platform != "darwin":
+        return ""
+    try:
+        from AppKit import NSWorkspace
+
+        app = NSWorkspace.sharedWorkspace().frontmostApplication()
+        if app is not None:
+            name = app.localizedName()
+            if name:
+                return str(name)
+    except Exception:
+        pass
+    return ""
+
+
+def is_likely_blank_screen_frame(jpeg_bytes: bytes) -> bool:
+    """Fast (<1ms) detector for uniform blank/permission-denied screenshots (even with a tiny corner mic dot)."""
+    if not jpeg_bytes:
+        return True
+    try:
+        with Image.open(io.BytesIO(jpeg_bytes)) as im:
+            small = im.convert("L").resize((32, 18), Image.Resampling.NEAREST)
+            pixels = small.tobytes()
+        if not pixels:
+            return True
+        ordered = sorted(pixels)
+        median = ordered[len(ordered) // 2]
+        uniform = sum(1 for p in pixels if abs(p - median) <= 4)
+        return (uniform / len(pixels)) >= 0.99
+    except Exception:
+        return False
+
+
 class DryRunExecutor:
     """Safe default executor: records commands with timestamps without injecting OS events."""
 
@@ -660,7 +695,7 @@ def _capture_via_quartz(*, max_edge: int, jpeg_quality: int, seq: int, display_i
         im = Image.frombuffer("RGB", (w, h), bytes(raw), "raw", "BGRX", bpr, 1).copy()
         if max(w, h) > max_edge:
             scale = max_edge / float(max(w, h))
-            im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.LANCZOS)
+            im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.BILINEAR)
         buf = io.BytesIO()
         im.save(buf, format="JPEG", quality=jpeg_quality)
         return ScreenFrame(jpeg_bytes=buf.getvalue(), width=im.width, height=im.height, seq=seq)

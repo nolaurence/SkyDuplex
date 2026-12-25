@@ -33,6 +33,10 @@ from ..actions.executor import (
     ActionExecutor,
     DryRunExecutor,
     capture_platform_screen,
+    check_macos_permissions,
+    get_macos_active_app_name,
+    get_macos_logical_bounds,
+    is_likely_blank_screen_frame,
     make_platform_executor,
     normalize_device_target,
 )
@@ -181,26 +185,70 @@ class SidecarSession:
         self._frame_stream_enabled: bool = False
         self._frame_fps: float = max(0.2, min(4.0, float(cfg.agent.sidecar_frame_fps)))
         self._frame_stream_task: asyncio.Task[Any] | None = None
+        self._warmup_task: asyncio.Task[Any] | None = None
         self._last_pushed_frame_bytes: bytes | None = None
+        self._blank_frame_warned: bool = False
         self._stream_seq: int = 0
 
     def is_task_preapproved(self, task_id: str | None) -> bool:
         return bool(task_id and task_id in self._preapproved_tasks)
 
+    def _macos_screen_permission_error(self) -> str | None:
+        if sys.platform != "darwin":
+            return None
+        if self.runtime.cfg.agent.dry_run or callable(self._frame_capturer):
+            return None
+        if normalize_device_target(self.runtime.cfg.agent.device_target) != "macos":
+            return None
+        perms = check_macos_permissions()
+        if perms.get("quartz_available") and not perms.get("screen_recording"):
+            return (
+                "缺少 macOS 屏幕录制权限（截屏为空白灰屏）。"
+                "请在 系统设置 → 隐私与安全性 → 屏幕录制 中勾选当前终端/Electron，然后完全重启终端。"
+            )
+        return None
+
+    def _schedule_llm_warmup(self) -> None:
+        """Pre-warm TLS connection pool and `/models` context-window probe in background."""
+        llm = self.runtime.llm
+        if not hasattr(llm, "detect_max_model_len"):
+            return
+        if self._warmup_task is not None and not self._warmup_task.done():
+            self._warmup_task.cancel()
+
+        async def _do_warmup() -> None:
+            try:
+                t0 = time.perf_counter()
+                srv_len = await llm.detect_max_model_len()  # type: ignore[attr-defined]
+                self.runtime._server_len_checked = True
+                eff = self.runtime.memory.set_server_max_model_len(srv_len)
+                dt = (time.perf_counter() - t0) * 1000.0
+                print(
+                    f"[WARMUP] LLM endpoint ready in {dt:.0f}ms "
+                    f"(server_max_model_len={srv_len}, effective_window={eff})",
+                    flush=True,
+                )
+            except Exception:
+                pass
+
+        self._warmup_task = asyncio.create_task(_do_warmup())
+
     def _refresh_active_app(self) -> str:
         if sys.platform == "win32":
             ctx = get_windows_active_window_context(include_monitors=False)
             self.active_app = str(ctx.get("activeApp") or "")
+        elif sys.platform == "darwin":
+            self.active_app = get_macos_active_app_name()
         return self.active_app
 
-    def _provide_frame(self, seq: int) -> ScreenFrame:
+    def _provide_frame(self, seq: int, *, max_edge: int | None = None, jpeg_quality: int | None = None) -> ScreenFrame:
         if callable(self._frame_capturer):
             return self._frame_capturer(seq)
         target = normalize_device_target(self.runtime.cfg.agent.device_target)
         return capture_platform_screen(
             target=target,
-            max_edge=self.runtime.cfg.agent.watch_max_edge,
-            jpeg_quality=self.runtime.cfg.agent.jpeg_quality,
+            max_edge=max_edge or self.runtime.cfg.agent.watch_max_edge,
+            jpeg_quality=jpeg_quality or self.runtime.cfg.agent.jpeg_quality,
             seq=seq,
             adb_serial=self.runtime.cfg.agent.adb_serial,
             adb_path=self.runtime.cfg.agent.adb_path,
@@ -256,7 +304,11 @@ class SidecarSession:
         elif "x1" in cmd.args and "y1" in cmd.args:
             x, y = int(cmd.args["x1"]), int(cmd.args["y1"])
 
-        _, _, pw, ph = get_windows_primary_bounds()
+        if sys.platform == "darwin":
+            _, _, pw_f, ph_f = get_macos_logical_bounds()
+            pw, ph = max(1, int(round(pw_f))), max(1, int(round(ph_f)))
+        else:
+            _, _, pw, ph = get_windows_primary_bounds()
         fw = frame.width if (frame and frame.width > 0) else pw
         fh = frame.height if (frame and frame.height > 0) else ph
         if x is None or y is None:
@@ -367,6 +419,7 @@ class SidecarSession:
                     self._preapproved_tasks.add(task_id)
 
             # System 1 Fast Path: sub-100ms atomic execution without VLM latency
+            t_intent0 = time.perf_counter()
             fast_cmds = match_fast_path_commands(text, frame=self.runtime.latest_frame)
             if fast_cmds is not None and mode in ("fast", "auto"):
                 await self.push_status("acting", f"快路径执行：{text}", task_id=task_id)
@@ -377,6 +430,11 @@ class SidecarSession:
                         await self.push_status("error", f"快路径失败：{res.error}", task_id=task_id)
                         return
                     await self.push_task_event(task_id, "step_done", f"已完成：{cmd.raw}")
+                dt_fast = (time.perf_counter() - t_intent0) * 1000.0
+                print(
+                    f"[FAST_PATH] {text!r} -> {', '.join(c.raw for c in fast_cmds)} in {dt_fast:.1f}ms",
+                    flush=True,
+                )
                 await self.push_task_event(task_id, "completed", f"已完成：{text}")
                 await self.push_status("idle", f"已完成：{text}", task_id=None)
                 return
@@ -384,6 +442,14 @@ class SidecarSession:
             if mode == "fast":
                 await self.push_task_event(task_id, "failed", f"快路径不支持该复杂指令，请使用 auto 模式：{text}")
                 await self.push_status("idle", "快路径未匹配，已回退空闲", task_id=None)
+                return
+
+            # Fail fast on macOS when Screen Recording permission is missing (avoids 30s blank-screen VLM loops)
+            perm_err = self._macos_screen_permission_error()
+            if perm_err:
+                print(f"[PERMISSION] {perm_err}", flush=True)
+                await self.push_task_event(task_id, "failed", perm_err)
+                await self.push_status("error", perm_err, task_id=None)
                 return
 
             # System 2 Slow VLM Planning & Execution Loop (with single-step steer re-plan loop)
@@ -469,8 +535,13 @@ class SidecarSession:
             cfg_llm.provider = msg["provider"].strip().lower()
             self.base_runtime.cfg.llm.provider = cfg_llm.provider
         if isinstance(msg.get("vlmEndpoint"), str) and sanitize_ascii_field(msg["vlmEndpoint"]):
-            cfg_llm.base_url = sanitize_ascii_field(msg["vlmEndpoint"]).rstrip("/")
+            new_base = sanitize_ascii_field(msg["vlmEndpoint"]).rstrip("/")
+            endpoint_changed = new_base != cfg_llm.base_url
+            cfg_llm.base_url = new_base
             self.base_runtime.cfg.llm.base_url = cfg_llm.base_url
+            if endpoint_changed:
+                self.runtime._server_len_checked = False
+                self._schedule_llm_warmup()
         if isinstance(msg.get("model"), str) and sanitize_ascii_field(msg["model"]):
             cfg_llm.model = sanitize_ascii_field(msg["model"])
             self.base_runtime.cfg.llm.model = cfg_llm.model
@@ -521,13 +592,25 @@ class SidecarSession:
             self._frame_stream_task = None
 
     async def _frame_stream_loop(self) -> None:
-        """Forward low-FPS (~1 FPS or change-triggered) JPEG frames from Python -> Electron."""
+        """Forward low-FPS (~1 FPS or change-triggered) JPEG frames directly at 640px for Omni."""
         try:
             while not self._closed and self._frame_stream_enabled:
                 interval = 1.0 / max(0.2, self._frame_fps)
                 try:
                     self._stream_seq += 1
-                    frame = await asyncio.to_thread(self._provide_frame, self._stream_seq)
+                    frame = await asyncio.to_thread(
+                        self._provide_frame, self._stream_seq, max_edge=640, jpeg_quality=55
+                    )
+                    if (
+                        not self._blank_frame_warned
+                        and not callable(self._frame_capturer)
+                        and await asyncio.to_thread(is_likely_blank_screen_frame, frame.jpeg_bytes)
+                    ):
+                        self._blank_frame_warned = True
+                        print(
+                            "[SCREEN] 检测到纯色空白截屏（大概率缺少屏幕录制权限），请检查系统隐私设置并重启终端。",
+                            flush=True,
+                        )
                     ratio = await asyncio.to_thread(
                         SkyDiveRuntime._visual_diff_ratio,
                         self._last_pushed_frame_bytes,
@@ -535,8 +618,12 @@ class SidecarSession:
                     )
                     if self._last_pushed_frame_bytes is None or ratio >= 0.035:
                         self._last_pushed_frame_bytes = frame.jpeg_bytes
-                        compact = await asyncio.to_thread(
-                            SkyDiveRuntime._downscale_frame, frame, 768, jpeg_quality=50
+                        compact = (
+                            frame
+                            if max(frame.width, frame.height) <= 640
+                            else await asyncio.to_thread(
+                                SkyDiveRuntime._downscale_frame, frame, 640, jpeg_quality=55
+                            )
                         )
                         await self.send_json(
                             {
@@ -575,7 +662,13 @@ class SidecarSession:
             unsub_models = (q, model_task)
 
         try:
-            await self.push_status("idle", "Sidecar 已连接，等待指令", task_id=None)
+            perm_err = self._macos_screen_permission_error()
+            if perm_err:
+                print(f"[PERMISSION] {perm_err}", flush=True)
+                await self.push_status("error", perm_err, task_id=None)
+            else:
+                await self.push_status("idle", "Sidecar 已连接，等待指令", task_id=None)
+            self._schedule_llm_warmup()
             while True:
                 raw = await self.ws.receive_text()
                 try:
@@ -603,6 +696,13 @@ class SidecarSession:
         finally:
             self._closed = True
             self._set_frame_stream(False)
+            if self._warmup_task is not None and not self._warmup_task.done():
+                wt = self._warmup_task
+                self._warmup_task = None
+                wt.cancel()
+                await asyncio.gather(wt, return_exceptions=True)
+            else:
+                self._warmup_task = None
             await self._cancel_active_runner("ws_disconnect", emit_aborted=False)
             if unsub_models is not None:
                 q, mtask = unsub_models

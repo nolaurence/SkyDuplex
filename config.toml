@@ -61,7 +61,7 @@ language = ""
 [agent]
 max_steps_per_task = 36
 fast_burst_max_steps = 12
-reflect_mode = "always"  # "always" (verify EVERY real user task with slow model) | "smart"
+reflect_mode = "turbo"  # "turbo" (skip slow verify on clean fast `done`) | "smart" | "always"
 coord_space = "pixel"
 dry_run = false
 post_action_settle_ms = 180
@@ -75,8 +75,8 @@ watch_post_action_cooldown_s = 0.8
 active_stream_min_interval_s = 0.12
 active_stream_min_change_ratio = 0.012
 think_frame_interval_ms = 220
-watch_max_edge = 1280
-jpeg_quality = 60
+watch_max_edge = 1024
+jpeg_quality = 55
 # Streaming partial-speech speculative early action (start safe prep before user finishes speaking)
 early_action_on_partial = true
 early_action_min_chars = 3

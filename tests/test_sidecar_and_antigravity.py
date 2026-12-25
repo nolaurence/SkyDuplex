@@ -113,17 +113,28 @@ def _make_test_app(tmp_path: Path, *, llm: Any | None = None, dry_run: bool = Tr
 
 def test_fast_path_atomic_commands():
     frame = _make_dummy_frame(1920, 1080)
-    cmds_down = match_fast_path_commands("往下滚动", frame=frame)
+    cmds_down = match_fast_path_commands("往下滚动", frame=frame, platform="win32")
     assert cmds_down is not None and cmds_down[0].verb == "scroll" and cmds_down[0].args["dy"] > 0
 
-    cmds_undo = match_fast_path_commands("撤回", frame=frame)
+    cmds_undo = match_fast_path_commands("撤回", frame=frame, platform="win32")
     assert cmds_undo is not None and cmds_undo[0].args["keys"] == ["ctrl", "z"]
 
-    cmds_enter = match_fast_path_commands("回车", frame=frame)
+    cmds_enter = match_fast_path_commands("回车", frame=frame, platform="win32")
     assert cmds_enter is not None and cmds_enter[0].args["keys"] == ["enter"]
 
-    cmds_switch = match_fast_path_commands("切窗口", frame=frame)
+    cmds_switch = match_fast_path_commands("切窗口", frame=frame, platform="win32")
     assert cmds_switch is not None and cmds_switch[0].args["keys"] == ["alt", "tab"]
+
+    # macOS native modifier & app alias support
+    cmds_undo_mac = match_fast_path_commands("撤回", frame=frame, platform="darwin")
+    assert cmds_undo_mac is not None and cmds_undo_mac[0].args["keys"] == ["cmd", "z"]
+
+    cmds_switch_mac = match_fast_path_commands("切窗口", frame=frame, platform="darwin")
+    assert cmds_switch_mac is not None and cmds_switch_mac[0].args["keys"] == ["cmd", "tab"]
+
+    cmds_chrome_mac = match_fast_path_commands("打开 Chrome 浏览器", frame=frame, platform="darwin")
+    assert cmds_chrome_mac is not None and cmds_chrome_mac[0].verb == "open_app"
+    assert cmds_chrome_mac[0].args["text"] == "Google Chrome"
 
     assert match_fast_path_commands("帮我打开浏览器搜索今天的天气", frame=frame) is None
 
@@ -749,12 +760,15 @@ def test_comni_omni_dll_detection_and_plain_llama_exclusion(tmp_path: Path, monk
 def test_voice_cua_intent_router_and_fast_open_app():
     from skydive_agent.models.omni_bridge import classify_voice_cua_intent
 
-    # Single-step app launch hits fast path -> open_app chrome
-    cmds = match_fast_path_commands("帮我打开谷歌浏览器")
+    # Single-step app launch hits fast path -> open_app chrome (Windows) / Google Chrome (macOS)
+    cmds = match_fast_path_commands("帮我打开谷歌浏览器", platform="win32")
     assert cmds is not None and cmds[0].verb == "open_app" and cmds[0].args["text"] == "chrome"
 
-    cmds_ch = match_fast_path_commands("打开Chrome")
+    cmds_ch = match_fast_path_commands("打开Chrome", platform="win32")
     assert cmds_ch is not None and cmds_ch[0].verb == "open_app" and cmds_ch[0].args["text"] == "chrome"
+
+    cmds_mac = match_fast_path_commands("帮我打开谷歌浏览器", platform="darwin")
+    assert cmds_mac is not None and cmds_mac[0].verb == "open_app" and cmds_mac[0].args["text"] == "Google Chrome"
 
     # Voice side-channel intent routing
     assert classify_voice_cua_intent("你好") is None

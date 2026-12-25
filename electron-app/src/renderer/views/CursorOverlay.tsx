@@ -145,9 +145,6 @@ export function CursorOverlay({ isDark }: { isDark: boolean }) {
             WebkitBackdropFilter: "blur(22px)",
             background: isDark ? "rgba(20, 24, 33, 0.88)" : "rgba(252, 254, 255, 0.92)",
             border: isDark ? "1px solid rgba(255,255,255,0.14)" : "1px solid rgba(217,227,241,0.95)",
-            boxShadow: isDark
-              ? "0 8px 26px rgba(0,0,0,0.42)"
-              : "0 8px 24px rgba(15,23,42,0.14)",
             display: "flex",
             alignItems: "center",
             gap: 9,

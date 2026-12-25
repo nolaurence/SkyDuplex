@@ -273,3 +273,98 @@ def test_windows_capture_reuses_thread_local_mss_handle(monkeypatch):
     f2 = win_mod.capture_windows_screen(max_edge=320, jpeg_quality=65, seq=2)
     assert f1.width == 320 and f2.width == 320
     assert created_count == 1, f"Expected thread-local mss reuse (1 ctor), got {created_count}"
+
+
+def test_blank_screen_frame_detector():
+    from PIL import ImageDraw
+    from skydive_agent.actions.executor import is_likely_blank_screen_frame
+
+    # Uniform dark grey screen with a tiny corner mic dot (exact macOS permission-denied capture shape)
+    blank = Image.new("RGB", (640, 360), (48, 49, 54))
+    ImageDraw.Draw(blank).ellipse((630, 4, 637, 11), fill=(255, 165, 0))
+    buf_blank = io.BytesIO()
+    blank.save(buf_blank, format="JPEG", quality=60)
+    assert is_likely_blank_screen_frame(buf_blank.getvalue()) is True
+
+    # Real desktop-like frame with window chrome & bright content area
+    real = Image.new("RGB", (640, 360), (30, 34, 42))
+    ImageDraw.Draw(real).rectangle((40, 40, 600, 320), fill=(245, 247, 250))
+    buf_real = io.BytesIO()
+    real.save(buf_real, format="JPEG", quality=60)
+    assert is_likely_blank_screen_frame(buf_real.getvalue()) is False
+
+
+def test_mid_task_wan_image_pruning_caps_inline_frames(tmp_path: Path):
+    seen_image_counts: list[int] = []
+
+    class _WanMultiStepLLM:
+        def __init__(self) -> None:
+            self.cfg = LLMConfig(base_url="https://api.deepseek.com/v1", model="deepseek-flash")
+            self._dedup_enabled = False
+            self.last_usage: dict[str, Any] = {"prompt_tokens": 1200, "prompt_cache_hit_tokens": 900}
+            self.last_ttft_ms: float | None = 25.0
+            self.last_decode_ms: float | None = 10.0
+            self._calls = 0
+
+        async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+            self._calls += 1
+            img_cnt = sum(
+                1
+                for m in messages
+                if isinstance(m.get("content"), list)
+                for p in m["content"]
+                if isinstance(p, dict) and p.get("type") == "image_url"
+            )
+            seen_image_counts.append(img_cnt)
+            if self._calls < 4:
+                yield f"click {100 + self._calls * 20} 200\n"
+            else:
+                yield 'done "finished"\n'
+
+        async def reflect_low_thinking(self, _messages: list[dict[str, Any]]) -> LLMCallResult:
+            return LLMCallResult(
+                content='{"task_completed": true, "should_continue": false, "next_action_plan": ""}',
+                elapsed_ms=5.0,
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    async def _run():
+        llm = _WanMultiStepLLM()
+        cfg = AppConfig(
+            vad=VADConfig(backend="energy"),
+            agent=AgentConfig(
+                dry_run=True,
+                reflect_mode="turbo",
+                post_action_settle_ms=0,
+                auto_capture_screen=False,
+            ),
+        )
+        cfg.context.runs_dir = str(tmp_path)
+        seq_counter = 0
+
+        def _cap(seq: int) -> ScreenFrame:
+            nonlocal seq_counter
+            seq_counter += 1
+            return ScreenFrame(
+                jpeg_bytes=_sample_jpeg((20 * seq_counter % 255, 60, 120)),
+                width=640,
+                height=360,
+                seq=seq,
+            )
+
+        rt = SkyDiveRuntime(
+            cfg,
+            llm=llm,
+            asr=MockASR(),
+            history=HistoryStore(str(tmp_path), session_id="wan_prune"),
+            frame_provider=_cap,
+        )
+        res = await rt.submit_text("multi-step click", source="sidecar", wait=True)
+        assert res["status"] == "completed"
+        assert len(seen_image_counts) == 4
+        assert max(seen_image_counts) <= 2, f"Expected <=2 inline WAN images per step, got {seen_image_counts}"
+        await rt.aclose()
+
+    asyncio.run(_run())

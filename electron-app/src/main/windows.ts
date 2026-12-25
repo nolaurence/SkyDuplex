@@ -50,10 +50,10 @@ export class WindowManager {
     }
     const primary = screen.getPrimaryDisplay();
     const { x, y, width, height } = primary.workArea;
-    const barW = 620;
-    const barH = 104;
+    const barW = 602;
+    const barH = 92;
     const bx = Math.round(x + (width - barW) / 2);
-    const by = Math.round(y + height - barH - 12);
+    const by = Math.round(y + height - barH - 14);
 
     const win = new BrowserWindow({
       x: bx,
@@ -62,17 +62,18 @@ export class WindowManager {
       height: barH,
       frame: false,
       transparent: true,
-      backgroundColor: "#00000000",
       resizable: false,
       maximizable: false,
       minimizable: false,
       skipTaskbar: true,
       alwaysOnTop: true,
       hasShadow: false,
+      roundedCorners: false,
       focusable: true,
       webPreferences: this.commonWebPreferences,
     });
 
+    win.setHasShadow(false);
     win.setAlwaysOnTop(true, "screen-saver");
     // 截屏自排除，防止 Python 侧视觉模型看到悬浮条
     try {
@@ -112,6 +113,7 @@ export class WindowManager {
       webPreferences: this.commonWebPreferences,
     });
 
+    win.setHasShadow(false);
     win.setAlwaysOnTop(true, "screen-saver");
     win.setIgnoreMouseEvents(true, { forward: true });
     try {
@@ -202,6 +204,7 @@ export class WindowManager {
         : {}),
       webPreferences: this.commonWebPreferences,
     });
+    win.setHasShadow(false);
     win.setAlwaysOnTop(true, "screen-saver");
     void win.loadURL(this.surfaceUrl("confirm"));
     win.webContents.once("did-finish-load", () => {
