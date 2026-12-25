@@ -445,8 +445,30 @@ body,
   border-radius: 4px;
 }
 
-.ms-detail-scroll::-webkit-scrollbar-thumb:hover {
+.ms-detail-scroll::-webkit-scrollbar-thumb:hover,
+.antd-settings-scroll::-webkit-scrollbar-thumb:hover {
   background: rgba(128, 138, 156, 0.52);
+}
+
+.antd-settings-scroll::-webkit-scrollbar {
+  width: 7px;
+}
+
+.antd-settings-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.antd-settings-scroll::-webkit-scrollbar-thumb {
+  background: rgba(128, 138, 156, 0.32);
+  border-radius: 4px;
+}
+
+/* 允许 Ant Design 表单输入框和静态文本正常选择复制 */
+.ant-input,
+.ant-input-affix-wrapper input,
+.ant-alert,
+.ant-typography {
+  user-select: text;
 }
 
 /* ==================== Grouped Form Cards & Primitives ==================== */
