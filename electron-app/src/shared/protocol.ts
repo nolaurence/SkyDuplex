@@ -312,6 +312,27 @@ export interface SidecarHealth {
   restartCount: number;
 }
 
+export interface MacOSPermissionsSnapshot {
+  platform: string;
+  isMacOS: boolean;
+  microphone: "granted" | "denied" | "not-determined" | "restricted" | "unknown";
+  screen: "granted" | "denied" | "not-determined" | "restricted" | "unknown";
+  accessibility: boolean;
+}
+
+export interface SidecarDevicePermissions {
+  configured_target?: string;
+  resolved_target?: string;
+  permissions?: {
+    platform?: string;
+    quartz_available?: boolean;
+    screen_recording?: boolean;
+    accessibility?: boolean;
+    logical_width?: number | null;
+    logical_height?: number | null;
+  };
+}
+
 export interface ElectronBridgeAPI {
   getTheme: () => Promise<"dark" | "light">;
   onThemeChange: (cb: (theme: "dark" | "light") => void) => () => void;
@@ -321,6 +342,9 @@ export interface ElectronBridgeAPI {
   getSidecarStatus: () => Promise<SidecarHealth>;
   restartSidecar: () => Promise<SidecarHealth>;
   onSidecarStatus: (cb: (status: SidecarHealth) => void) => () => void;
+  getMacOSPermissions: () => Promise<MacOSPermissionsSnapshot>;
+  requestMacOSPermission: (kind: "microphone" | "screen" | "accessibility") => Promise<MacOSPermissionsSnapshot>;
+  relaunchApp: () => Promise<void>;
   openSettingsWindow: () => Promise<void>;
   openExternalUrl: (url: string) => Promise<void>;
   pickDirectory: (defaultPath?: string) => Promise<string | null>;

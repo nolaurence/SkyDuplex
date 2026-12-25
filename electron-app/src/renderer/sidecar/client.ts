@@ -2,6 +2,7 @@ import type {
   AntigravityAuthStatus,
   ClientToSidecarMessage,
   LocalModelsResponse,
+  SidecarDevicePermissions,
   SidecarToClientMessage,
 } from "../../shared/protocol";
 
@@ -298,5 +299,13 @@ export class SidecarClient {
   async cancelLocalRuntimeDownload(): Promise<unknown> {
     const resp = await fetch(`${this.baseUrl}/v1/models/runtime/cancel`, { method: "POST" });
     return await resp.json();
+  }
+
+  async getDevicePermissions(): Promise<SidecarDevicePermissions> {
+    const resp = await fetch(`${this.baseUrl}/v1/device`);
+    if (!resp.ok) {
+      throw new Error(`HTTP ${resp.status}`);
+    }
+    return (await resp.json()) as SidecarDevicePermissions;
   }
 }

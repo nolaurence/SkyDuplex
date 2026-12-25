@@ -1,8 +1,13 @@
-import { app, dialog, ipcMain, nativeTheme, session, shell, Tray } from "electron";
+import { app, dialog, ipcMain, nativeTheme, session, shell, systemPreferences, Tray } from "electron";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
-import { DEFAULT_APP_SETTINGS, type AppSettings, type ConfirmRequestMessage } from "../shared/protocol";
+import {
+  DEFAULT_APP_SETTINGS,
+  type AppSettings,
+  type ConfirmRequestMessage,
+  type MacOSPermissionsSnapshot,
+} from "../shared/protocol";
 import { registerGlobalHotkeys, unregisterGlobalHotkeys } from "./hotkeys";
 import { SidecarManager } from "./sidecar";
 import { setupTray } from "./tray";
@@ -159,6 +164,61 @@ if (!gotLock) {
     });
     ipcMain.handle("sidecar:status", () => sidecar?.getStatus());
     ipcMain.handle("sidecar:restart", async () => (sidecar ? sidecar.restart() : null));
+
+    const readMacOSPermissions = (): MacOSPermissionsSnapshot => {
+      if (process.platform !== "darwin") {
+        return {
+          platform: process.platform,
+          isMacOS: false,
+          microphone: "granted",
+          screen: "granted",
+          accessibility: true,
+        };
+      }
+      const norm = (v: string): MacOSPermissionsSnapshot["microphone"] =>
+        v === "granted" || v === "denied" || v === "not-determined" || v === "restricted" ? v : "unknown";
+      return {
+        platform: process.platform,
+        isMacOS: true,
+        microphone: norm(systemPreferences.getMediaAccessStatus("microphone")),
+        screen: norm(systemPreferences.getMediaAccessStatus("screen")),
+        accessibility: systemPreferences.isTrustedAccessibilityClient(false),
+      };
+    };
+
+    ipcMain.handle("permissions:get-macos", () => readMacOSPermissions());
+    ipcMain.handle(
+      "permissions:request-macos",
+      async (_ev, kind: "microphone" | "screen" | "accessibility") => {
+        if (process.platform !== "darwin") {
+          return readMacOSPermissions();
+        }
+        if (kind === "microphone") {
+          const cur = systemPreferences.getMediaAccessStatus("microphone");
+          if (cur === "not-determined") {
+            await systemPreferences.askForMediaAccess("microphone");
+          } else if (cur !== "granted") {
+            await shell.openExternal(
+              "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+            );
+          }
+        } else if (kind === "accessibility") {
+          systemPreferences.isTrustedAccessibilityClient(true);
+          await shell.openExternal(
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+          );
+        } else if (kind === "screen") {
+          await shell.openExternal(
+            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+          );
+        }
+        return readMacOSPermissions();
+      }
+    );
+    ipcMain.handle("app:relaunch", () => {
+      app.relaunch();
+      app.quit();
+    });
     ipcMain.handle("window:open-settings", () => {
       windows?.openSettings();
     });
