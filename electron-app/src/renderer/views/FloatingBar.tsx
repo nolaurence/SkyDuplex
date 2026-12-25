@@ -1,4 +1,4 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   DEFAULT_APP_SETTINGS,
   type AppSettings,
@@ -107,6 +107,7 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
   const [voiceActive, setVoiceActive] = useState(false);
   const [voiceNote, setVoiceNote] = useState("");
   const [transientCaption, setTransientCaption] = useState<{ text: string; done: boolean } | null>(null);
+  const [replyCard, setReplyCard] = useState<string | null>(null);
   const [micLevel, setMicLevel] = useState(0);
 
   const sidecarRef = useRef<SidecarClient | null>(null);
@@ -114,6 +115,47 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
   const settingsRef = useRef<AppSettings>(DEFAULT_APP_SETTINGS);
   const activeTaskIdRef = useRef<string | null>(null);
   const captionTimerRef = useRef<number | null>(null);
+  const replyTimerRef = useRef<number | null>(null);
+  const replyCardRef = useRef<HTMLDivElement | null>(null);
+
+  const dismissReplyCard = () => {
+    if (replyTimerRef.current !== null) {
+      window.clearTimeout(replyTimerRef.current);
+      replyTimerRef.current = null;
+    }
+    setReplyCard(null);
+  };
+
+  const showReplyCard = (text: string, durationMs = 12000) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+    setReplyCard(trimmed);
+    if (replyTimerRef.current !== null) {
+      window.clearTimeout(replyTimerRef.current);
+    }
+    replyTimerRef.current = window.setTimeout(() => {
+      setReplyCard(null);
+      replyTimerRef.current = null;
+    }, durationMs);
+  };
+
+  const pauseReplyCardTimer = () => {
+    if (replyTimerRef.current !== null) {
+      window.clearTimeout(replyTimerRef.current);
+      replyTimerRef.current = null;
+    }
+  };
+
+  const resumeReplyCardTimer = (durationMs = 6000) => {
+    if (!replyCard) return;
+    if (replyTimerRef.current !== null) {
+      window.clearTimeout(replyTimerRef.current);
+    }
+    replyTimerRef.current = window.setTimeout(() => {
+      setReplyCard(null);
+      replyTimerRef.current = null;
+    }, durationMs);
+  };
 
   const showTransientCaption = (text: string, done = false, durationMs = 5000) => {
     const trimmed = text.trim();
@@ -163,6 +205,7 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
     const rtManager = new RealtimeVoiceManager(DEFAULT_APP_SETTINGS, {
       onDispatchIntent: (intent, mode) => {
         window.skydiveBridge?.blurFloatingBar();
+        dismissReplyCard();
         const tid = client.sendUserIntent(intent, mode);
         setActiveTaskId(tid);
         showTransientCaption(`你：${intent}`);
@@ -252,7 +295,8 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
         }
         const replyText = msg.reply?.trim();
         if (replyText) {
-          showTransientCaption(`AI：${replyText}`, kind === "completed", 10000);
+          clearTransientCaption();
+          showReplyCard(replyText, 12000);
         } else if (msg.message?.trim()) {
           showTransientCaption(msg.message, kind === "completed");
         }
@@ -315,11 +359,34 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
         window.clearTimeout(captionTimerRef.current);
         captionTimerRef.current = null;
       }
+      if (replyTimerRef.current !== null) {
+        window.clearTimeout(replyTimerRef.current);
+        replyTimerRef.current = null;
+      }
       for (const fn of unsubs) fn();
       rtManager.stop();
       client.disconnect();
     };
   }, []);
+
+  useLayoutEffect(() => {
+    if (!replyCard) {
+      window.skydiveBridge?.resizeFloatingBar(92);
+      return;
+    }
+    const el = replyCardRef.current;
+    const syncHeight = () => {
+      const cardH = el ? Math.ceil(el.getBoundingClientRect().height) : 72;
+      // 52px capsule + 10px padding + 8px gap + cardH + 6px breathing room
+      window.skydiveBridge?.resizeFloatingBar(Math.max(92, cardH + 76));
+    };
+    syncHeight();
+    if (el && typeof ResizeObserver !== "undefined") {
+      const ro = new ResizeObserver(syncHeight);
+      ro.observe(el);
+      return () => ro.disconnect();
+    }
+  }, [replyCard]);
 
   const handleToggleVoice = () => {
     const rt = realtimeRef.current;
@@ -337,6 +404,7 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
     const text = inputText.trim();
     if (!text || !sidecarRef.current) return;
     setInputText("");
+    dismissReplyCard();
     if (document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
     }
@@ -369,10 +437,34 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
       !transientCaption &&
       !/^(skyduplex|miniskydive|electron)(\.exe)?$/i.test(activeApp.trim())
   );
-  const showStatusStrip = Boolean(statusLine);
+  const showStatusStrip = Boolean(statusLine) && !replyCard;
 
   return (
     <div className="ms-bar-shell">
+      {/* MiniSkydive 风格悬浮回答卡片（完整多行展示后台 VLM 的 say 结果，可复制/手动关闭） */}
+      {replyCard && (
+        <div
+          ref={replyCardRef}
+          className="ms-reply-card no-drag"
+          onMouseEnter={pauseReplyCardTimer}
+          onMouseLeave={() => resumeReplyCardTimer(6000)}
+        >
+          <div className="ms-reply-header">
+            <span className="ms-reply-dot" />
+            <span className="ms-reply-tag">SKYDUPLEX</span>
+            <button
+              type="button"
+              className="ms-reply-close"
+              onClick={dismissReplyCard}
+              title="关闭"
+            >
+              ×
+            </button>
+          </div>
+          <div className="ms-reply-body">{replyCard}</div>
+        </div>
+      )}
+
       {/* 顶部细长毛玻璃状态胶囊（唯一实时转写 / 执行进度 / 错误气泡，随悬浮条移动） */}
       {showStatusStrip && (
         <div className="ms-status-strip drag-region" title={statusLine}>

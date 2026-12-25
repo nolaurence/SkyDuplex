@@ -239,6 +239,9 @@ if (!gotLock) {
     ipcMain.on("window:blur-bar", () => {
       windows?.blurFloatingBar();
     });
+    ipcMain.on("window:resize-bar", (_ev, height: number) => {
+      windows?.resizeFloatingBar(height);
+    });
     ipcMain.handle("shell:open-external", async (_ev, url: string) => {
       if (typeof url === "string" && /^https?:\/\//i.test(url)) {
         await shell.openExternal(url);

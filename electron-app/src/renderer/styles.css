@@ -137,6 +137,75 @@ body,
   text-overflow: ellipsis;
 }
 
+.ms-reply-card {
+  width: 100%;
+  max-width: 588px;
+  padding: 10px 14px 12px 14px;
+  border-radius: 16px;
+  background: var(--ms-bar-bg);
+  border: 1.3px solid rgba(99, 102, 241, 0.72);
+  backdrop-filter: blur(26px) saturate(150%);
+  -webkit-backdrop-filter: blur(26px) saturate(150%);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.ms-reply-header {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.ms-reply-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--ms-indigo-hi);
+  flex-shrink: 0;
+}
+
+.ms-reply-tag {
+  font-family: "SF Mono", ui-monospace, "Cascadia Mono", Menlo, Consolas, monospace;
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.05em;
+  color: var(--ms-indigo-hi);
+  flex: 1;
+}
+
+.ms-reply-close {
+  width: 18px;
+  height: 18px;
+  border-radius: 999px;
+  border: none;
+  background: var(--ms-control-bg);
+  color: var(--ms-muted);
+  font-size: 13px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.ms-reply-close:hover {
+  background: var(--ms-control-hover);
+  color: var(--ms-fg);
+}
+
+.ms-reply-body {
+  font-size: 13.5px;
+  line-height: 1.5;
+  color: var(--ms-fg);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 180px;
+  overflow-y: auto;
+  user-select: text;
+}
+
 .ms-capsule-wrap {
   position: relative;
   width: 100%;

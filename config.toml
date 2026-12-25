@@ -62,7 +62,7 @@ language = ""
 max_steps_per_task = 36
 fast_burst_max_steps = 12
 reflect_mode = "turbo"  # "turbo" (skip slow verify on clean fast `done`) | "smart" | "always"
-coord_space = "1000"  # "1000" (normalized 0..1000, default) | "pixel" (native WxH screenshot pixels)
+coord_space = "pixel"  # "pixel" (native WxH screenshot pixels, best for no-CoT fast models) | "1000" (0..1000)
 dry_run = false
 post_action_settle_ms = 180
 post_action_fresh_timeout_ms = 400
@@ -88,4 +88,4 @@ slow_max_tool_rounds = 5
 # Lightweight cross-platform AX Tree / UIA hybrid perception (best-effort, silent fallback to screenshot)
 ui_tree_enabled = true
 ui_tree_max_nodes = 80
-ui_tree_timeout_ms = 150
+ui_tree_timeout_ms = 350

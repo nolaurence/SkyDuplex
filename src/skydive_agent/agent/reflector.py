@@ -22,10 +22,20 @@ def _extract_json_dict(raw: str) -> dict[str, Any]:
     try:
         obj = json.loads(text)
     except json.JSONDecodeError:
-        m = _JSON_OBJ.search(text)
-        if not m:
+        decoder = json.JSONDecoder()
+        obj = None
+        for idx, ch in enumerate(text):
+            if ch != "{":
+                continue
+            try:
+                cand, _ = decoder.raw_decode(text, idx)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(cand, dict):
+                obj = cand
+                break
+        if obj is None:
             raise ValueError(f"reflection did not return JSON: {raw[:200]!r}") from None
-        obj = json.loads(m.group(0))
     if not isinstance(obj, dict):
         raise ValueError("reflection JSON must be an object")
     return obj

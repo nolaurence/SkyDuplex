@@ -21,6 +21,7 @@ const api: ElectronBridgeAPI = {
   relaunchApp: () => ipcRenderer.invoke("app:relaunch"),
   openSettingsWindow: () => ipcRenderer.invoke("window:open-settings"),
   blurFloatingBar: () => ipcRenderer.send("window:blur-bar"),
+  resizeFloatingBar: (height) => ipcRenderer.send("window:resize-bar", height),
   openExternalUrl: (url) => ipcRenderer.invoke("shell:open-external", url),
   pickDirectory: (defaultPath) => ipcRenderer.invoke("dialog:pick-directory", defaultPath),
   pickGgufFiles: (defaultPath) => ipcRenderer.invoke("dialog:pick-gguf", defaultPath),

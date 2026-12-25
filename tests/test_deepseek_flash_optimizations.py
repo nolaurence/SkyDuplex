@@ -192,10 +192,23 @@ def test_config_toml_budget_and_coord_space_defaults():
     cfg = load_config(repo_root / "config.toml")
     assert cfg.llm.reflect_max_tokens == 2048
     assert cfg.agent.slow_max_tool_rounds == 5
-    assert cfg.agent.coord_space == "1000"
+    assert cfg.agent.coord_space == "pixel"
     assert cfg.agent.ui_tree_enabled is True
     assert cfg.agent.ui_tree_max_nodes == 80
-    assert cfg.agent.ui_tree_timeout_ms == 150
+    assert cfg.agent.ui_tree_timeout_ms == 350
+
+
+def test_reflector_json_tolerates_trailing_extra_data():
+    from skydive_agent.agent.reflector import parse_reflection_json
+
+    raw = (
+        '{"task_completed": false, "should_continue": true, "next_action_plan": "click 104 96"}'
+        ' {"extra": true}'
+    )
+    dec = parse_reflection_json(raw)
+    assert dec.task_completed is False
+    assert dec.should_continue is True
+    assert dec.next_action_plan == "click 104 96"
 
 
 def test_extract_reasoning_tokens_formats():

@@ -297,6 +297,23 @@ export class WindowManager {
     }
   }
 
+  /** Keep the floating bar bottom-anchored while expanding upward for multi-line reply cards */
+  resizeFloatingBar(targetHeight: number): void {
+    const win = this.barWindow;
+    if (!win || win.isDestroyed()) return;
+    const clampedH = Math.max(92, Math.min(340, Math.round(Number(targetHeight) || 92)));
+    try {
+      const b = win.getBounds();
+      if (b.height === clampedH) return;
+      const disp = screen.getDisplayMatching(b);
+      const bottomY = b.y + b.height;
+      const nextY = Math.max(disp.workArea.y + 4, bottomY - clampedH);
+      win.setBounds({ x: b.x, y: nextY, width: b.width, height: clampedH }, false);
+    } catch {
+      // ignore
+    }
+  }
+
   toggleFloatingBar(): void {
     if (!this.barWindow || this.barWindow.isDestroyed()) {
       this.createFloatingBar();

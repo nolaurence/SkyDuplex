@@ -160,7 +160,7 @@ class AgentConfig:
     max_steps_per_task: int = 36
     fast_burst_max_steps: int = 12  # Fast closed-loop steps before escalating to slow planner/verifier
     reflect_mode: str = "smart"  # "smart" (verify GUI tasks) | "always" | "turbo" (skip slow on clean fast `done`)
-    coord_space: str = "1000"  # "1000" / "normalized" (0..1000) | "pixel" (native WxH screenshot pixels)
+    coord_space: str = "pixel"  # "pixel" (native WxH screenshot pixels) | "1000" / "normalized" (0..1000)
     device_target: str = "auto"  # "auto" (macos/windows/linux host) | "macos" | "windows" | "linux" | "android" ("phone")
     adb_serial: str = ""  # Optional Android ADB device serial (e.g. "emulator-5554" or "192.168.1.20:5555")
     adb_path: str = "adb"
@@ -193,7 +193,7 @@ class AgentConfig:
     # Lightweight cross-platform AX Tree / UIA hybrid perception
     ui_tree_enabled: bool = True
     ui_tree_max_nodes: int = 80
-    ui_tree_timeout_ms: int = 150
+    ui_tree_timeout_ms: int = 350
     # Windows DPI & Sidecar safety/frame stream defaults
     dpi_mode: str = "per_monitor_v2"
     safety_confirm_enabled: bool = True

@@ -348,6 +348,7 @@ export interface ElectronBridgeAPI {
   relaunchApp: () => Promise<void>;
   openSettingsWindow: () => Promise<void>;
   blurFloatingBar: () => void;
+  resizeFloatingBar: (height: number) => void;
   openExternalUrl: (url: string) => Promise<void>;
   pickDirectory: (defaultPath?: string) => Promise<string | null>;
   pickGgufFiles: (defaultPath?: string) => Promise<string[]>;
