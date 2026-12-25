@@ -311,6 +311,7 @@ export class RealtimeVoiceManager {
     this.active = false;
     this.mic.stop();
     this.player.flush();
+    this.cancelLocalTts();
     this.resetO55State();
     if (this.ws) {
       const ws = this.ws;
@@ -416,6 +417,30 @@ export class RealtimeVoiceManager {
     this.injectContextNote(contextText, msg.state === "waiting_confirm");
   }
 
+  /** 本地 TTS 兜底播报（用于 local_omni / local_asr_fallback 回传后台 VLM 的 `say` 查询结果） */
+  private speakLocalTts(text: string): void {
+    const clean = (text || "").trim();
+    if (!clean || typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    try {
+      window.speechSynthesis.cancel();
+      const utter = new SpeechSynthesisUtterance(clean);
+      utter.lang = /[\u4e00-\u9fff]/.test(clean) ? "zh-CN" : "en-US";
+      utter.rate = 1.08;
+      window.speechSynthesis.speak(utter);
+    } catch {
+      // ignore speechSynthesis failure on headless environments
+    }
+  }
+
+  private cancelLocalTts(): void {
+    if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+    try {
+      window.speechSynthesis.cancel();
+    } catch {
+      // ignore
+    }
+  }
+
   /** 借鉴 task-reporter：仅在关键节点（完成/失败/急停）触发简短语音播报 */
   notifyTaskEvent(ev: TaskEventMessage): void {
     const kind = ev.event || ev.eventType;
@@ -425,7 +450,22 @@ export class RealtimeVoiceManager {
     }
     if (kind === "completed" || kind === "aborted" || kind === "failed") {
       if (this.activeTaskId === ev.taskId) this.activeTaskId = null;
-      this.injectContextNote(`[任务节点:${kind}] ${ev.message}`, true);
+      const replyText = (ev.reply || "").trim();
+      const p = this.settings.realtimeProvider;
+      if (replyText && (p === "local_omni" || p === "local_asr_fallback")) {
+        // 本地全双工/本地 ASR 模式下，后台 VLM 的 `say` 回答无法通过云端事件回注，
+        // 直接用系统 TTS 播报并同步到字幕，避免“查完屏幕结果却一言不发”。
+        this.actions.onTranscript("assistant", replyText);
+        if (this.active) {
+          this.speakLocalTts(replyText);
+        }
+        return;
+      }
+      if (replyText) {
+        this.injectContextNote(`[后台回答，请简短口头转达给用户] ${replyText}`, true);
+      } else {
+        this.injectContextNote(`[任务节点:${kind}] ${ev.message}`, true);
+      }
     }
   }
 
@@ -648,6 +688,7 @@ export class RealtimeVoiceManager {
           },
           onLevel: (lvl) => this.actions.onMicLevel(lvl),
           onSpeechStart: () => {
+            this.cancelLocalTts();
             // Native full-duplex models (MiniCPM-o 4.5 / 5.5) natively listen while speaking;
             // NEVER send `response.cancel` on speech start.
             if (provider !== "local_omni" && provider !== "minicpm_o_5_5") {
@@ -890,6 +931,7 @@ export class RealtimeVoiceManager {
 
     if (name === "stop_cua") {
       const reason = String(args.reason || "voice_stop");
+      this.cancelLocalTts();
       this.actions.onAbortTask(reason);
       return { accepted: true, message: "已立即下发急停信号" };
     }

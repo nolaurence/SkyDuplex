@@ -112,6 +112,7 @@ export interface TaskEventMessage {
   event: TaskEventKind;
   eventType?: TaskEventKind;
   message: string;
+  reply?: string | null;
   timestamp: number;
 }
 

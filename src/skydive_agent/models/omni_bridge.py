@@ -52,14 +52,25 @@ _DEFAULT_LISTEN_PROB_SCALE = 1.12
 _DEFAULT_FORCE_LISTEN_COUNT = 2
 
 # Low-latency streaming & audio defaults (overridable via env vars)
-_DEFAULT_VAD_HANGOVER_MS = 360
-_DEFAULT_VISION_INTERVAL_S = 1.5
+# 650ms hangover keeps natural Chinese commands (e.g. "然后把第三行的那个窗口... 关掉") intact
+# without slicing off the trailing action verb mid-breath.
+_DEFAULT_VAD_HANGOVER_MS = 650
+_DEFAULT_VISION_INTERVAL_S = 2.5
+_DEFAULT_CONTEXT_ROLLOVER_CHUNKS = 140
 _WAV_POLL_ACTIVE_S = 0.035
 _WAV_POLL_IDLE_S = 0.15
 _STREAM_DELTA_FLUSH_MS = 80.0
+_TTS_ECHO_WINDOW_S = 8.0
+_NORM_STRIP_RE = re.compile(r"[\s。，！？,.!?~～、：:;；\"'“”‘’()（）\[\]【】]+")
+_NOISE_ONLY_RE = re.compile(r"^[\u3040-\u30ff]{1,2}$")  # stray 1-2 char kana noise from SenseVoice
 
 _STOP_INTENT_RE = re.compile(
-    r"^(?:停|停下|停一下|停下来|别动|别点了|停止|停止操作|取消任务|全部停止|急停|stop|abort|cancel)$",
+    r"^(?:停|停下|停一下|停下来|停掉|别动|别点了|别等了|停止|停止操作|取消任务|全部停止|急停|stop|abort|cancel)$",
+    re.IGNORECASE,
+)
+_STOP_PHRASE_RE = re.compile(
+    r"(?:直接停掉|直接停下|都停掉|也停掉|停掉吧|停下来吧|停止操作|停止任务|取消任务|全部停止|"
+    r"不需要你干|不用你干|别等了.*停|不用等了.*停|action.*停掉|把.*停掉)",
     re.IGNORECASE,
 )
 _CONFIRM_YES_RE = re.compile(r"^(?:确认|确认执行|同意|批准|好的执行|是的确认|confirm|approve)$", re.IGNORECASE)
@@ -77,12 +88,48 @@ _DIRECT_DICTATION_RE = re.compile(
     re.IGNORECASE,
 )
 _ACTION_VERB_RE = re.compile(
-    r"(?:打开|启动|开启|关闭|关掉|退出|点击|点一下|点开|点选|点这个|点那个|双击|右键|搜索|搜一下|查一下|输入|键入|录入|打字|写入|填写|填入|发送|新建|"
-    r"创建|删除|最小化|最大化|切换|滚动|往下|往上|返回|刷新|复制|粘贴|撤回|撤销|保存|截图|清空|回车|换行|帮我|给我|"
-    r"点.{0,8}(?:输入框|搜索框|文本框|对话[框栏]|聊天框|地址栏|按钮|图标|链接|这里|那里)|"
-    r"open\s+|click\s+|search\s+|close\s+|type\s+|scroll\s+)",
+    r"(?:打开|开一下|启动|开启|关闭|关掉|关了|关上|关一下|退出|点击|点一下|点开|点选|点中|点进|点这个|点那个|双击|右键|"
+    r"按一下|按下|敲一下|选中|选一下|选第|勾选|取消勾选|搜索|搜一下|搜下|查一下|查下|输入|键入|录入|打字|写入|填写|填入|填一下|写一下|写个|"
+    r"发送|发一下|发给|回复|转发|新建|创建|删除|删掉|删了|移除|最小化|最大化|还原|全屏|置顶|展开|收起|折叠|切换|切到|切回|"
+    r"滚动|滑一下|往下|往上|翻页|上一页|下一页|返回|后退|前进|刷新|复制|粘贴|剪切|撤回|撤销|重做|保存|另存为|截图|清空|清掉|回车|换行|"
+    r"拖动|拖到|拉一下|挪到|移到|移动到|放大|缩小|播放|暂停|继续播放|静音|取消静音|调大|调小|上一首|下一首|跳过|快进|快退|"
+    r"下载|上传|安装|卸载|运行|执行|提交|登录|登出|重命名|点赞|收藏|关注|帮我|给我|请把|麻烦把|回到桌面|"
+    r"(?:点|选|开|关|进).{0,8}(?:输入框|搜索框|文本框|对话[框栏]|聊天框|地址栏|按钮|图标|链接|窗口|页面|标签|菜单|这里|那里|第[一二三四五六七八九十\d]+[行个条页项])|"
+    r"open\s+|click\s+|search\s+|close\s+|type\s+|scroll\s+|press\s+|select\s+|switch\s+|minimize\s+|maximize\s+)",
     re.IGNORECASE,
 )
+_UI_DISPOSAL_RE = re.compile(
+    r"把.{0,18}(?:窗口|页面|网页|标签|文件|文件夹|按钮|图标|链接|软件|应用|程序|输入框|搜索框|弹窗|提示|视频|音频|音乐|图片|文字|内容|菜单|列表|第[一二三四五六七八九十\d]+[行个条页项])",
+    re.IGNORECASE,
+)
+
+
+def _norm_for_echo(text: str) -> str:
+    return _NORM_STRIP_RE.sub("", (text or "").strip()).lower()
+
+
+def is_assistant_tts_echo(
+    heard_text: str,
+    recent_tts: list[tuple[str, float]],
+    *,
+    now: float | None = None,
+    window_s: float = _TTS_ECHO_WINDOW_S,
+) -> bool:
+    """Return True if `heard_text` is likely a residual acoustic echo of recent assistant TTS."""
+    nh = _norm_for_echo(heard_text)
+    if len(nh) < 3:
+        return False
+    cur = time.monotonic() if now is None else now
+    for tts_norm, ts in recent_tts:
+        if cur - ts > window_s or len(tts_norm) < 3:
+            continue
+        if nh in tts_norm or tts_norm in nh:
+            return True
+        # Character-level overlap ratio (robust to minor ASR substitutions like 您->你)
+        common = sum(min(nh.count(ch), tts_norm.count(ch)) for ch in set(nh))
+        if (common / len(nh)) >= 0.72 and len(nh) <= len(tts_norm) + 4:
+            return True
+    return False
 
 
 def classify_voice_cua_intent(transcript: str) -> dict[str, Any] | None:
@@ -100,14 +147,16 @@ def classify_voice_cua_intent(transcript: str) -> dict[str, Any] | None:
         return {"name": "run_cua", "arguments": {"intent": cleaned, "mode": "fast"}}
     if _STEER_INTENT_RE.search(cleaned):
         return {"name": "steer_cua", "arguments": {"feedback": cleaned}}
-    # Explicit typing/dictation commands (e.g. "输入你好", "帮我输入谢谢") can contain greeting/question words
-    # as the text payload — route them BEFORE `_QUESTION_ONLY_RE` so payloads like "你好" are never dropped!
+    # Explicit typing/dictation commands (e.g. "输入你好", "输入停止", "帮我输入谢谢") can contain greeting/stop words
+    # as the text payload — route them BEFORE stop-phrase / `_QUESTION_ONLY_RE` checks!
     if _DIRECT_DICTATION_RE.search(cleaned):
         return {"name": "run_cua", "arguments": {"intent": cleaned, "mode": "auto"}}
+    if _STOP_PHRASE_RE.search(cleaned):
+        return {"name": "stop_cua", "arguments": {"reason": f"voice_stop:{cleaned}"}}
     # Skip pure greetings / screen questions (e.g. "你现在看到我打开的是什么", "太快了放慢一点")
     if _QUESTION_ONLY_RE.search(cleaned):
         return None
-    if _ACTION_VERB_RE.search(cleaned):
+    if _ACTION_VERB_RE.search(cleaned) or _UI_DISPOSAL_RE.search(cleaned):
         return {"name": "run_cua", "arguments": {"intent": cleaned, "mode": "auto"}}
     return None
 
@@ -286,6 +335,8 @@ class LocalOmniDuplexBridge:
             vcfg.streaming_partial = False
             self._vad = make_vad(vcfg)
         self._last_dispatched_intent: tuple[str, float] = ("", 0.0)
+        self._recent_tts_texts: list[tuple[str, float]] = []
+        self._turn_tts_accum: str = ""
         # `trust_env=False` ensures Windows Clash/V2Ray system proxies never hijack 127.0.0.1
         self._client = http_client or httpx.AsyncClient(
             timeout=httpx.Timeout(120.0, connect=8.0),
@@ -304,6 +355,8 @@ class LocalOmniDuplexBridge:
 
         self._seen_wavs: set[str] = set()
         self._chunk_cnt = 0
+        self._chunks_since_reset = 0
+        self._session_upd_body: dict[str, Any] | None = None
         self._initialized = False
         self._use_tts = True
         self._ws_send_lock = asyncio.Lock()
@@ -407,6 +460,7 @@ class LocalOmniDuplexBridge:
     ) -> None:
         self._use_tts = use_tts
         self._chunk_cnt = 0
+        self._chunks_since_reset = 0
         self._seen_wavs.clear()
         self._last_vision_bytes = None
         self._reset_output_dir()
@@ -433,6 +487,17 @@ class LocalOmniDuplexBridge:
         eff_force_listen = int(
             force_listen_count if force_listen_count is not None else _DEFAULT_FORCE_LISTEN_COUNT
         )
+        upd_common: dict[str, Any] = {
+            "media_type": 2,
+            "duplex_mode": True,
+            "voice_clone_prompt": voice_clone_prompt,
+            "assistant_prompt": assistant_prompt,
+            "listen_prob_scale": eff_listen_scale,
+            "force_listen_count": eff_force_listen,
+        }
+        if ref_wav:
+            upd_common["voice_audio"] = ref_wav
+        self._session_upd_body = dict(upd_common)
 
         already_inited = bool(self._shared.get("initialized"))
         if not already_inited:
@@ -565,6 +630,7 @@ class LocalOmniDuplexBridge:
         t_start = time.perf_counter()
         cnt = self._chunk_cnt
         self._chunk_cnt += 1
+        self._chunks_since_reset += 1
 
         wav_path = write_pcm16_wav(self._temp_dir / f"duplex_{cnt}.wav", pcm16_1s, _AUDIO_IN_SR)
         img_path_str = ""
@@ -686,6 +752,20 @@ class LocalOmniDuplexBridge:
                 emitted_tool_count += 1
 
             clean_text = _TOOL_TAG_RE.sub("", raw_text).strip()
+            if clean_text:
+                now_ts = time.monotonic()
+                self._turn_tts_accum = (self._turn_tts_accum + clean_text)[-240:]
+                norm_accum = _norm_for_echo(self._turn_tts_accum)
+                if len(norm_accum) >= 3:
+                    self._recent_tts_texts.append((norm_accum, now_ts))
+                norm_piece = _norm_for_echo(clean_text)
+                if len(norm_piece) >= 3 and norm_piece != norm_accum:
+                    self._recent_tts_texts.append((norm_piece, now_ts))
+                self._recent_tts_texts = [
+                    (txt, ts) for txt, ts in self._recent_tts_texts[-16:] if (now_ts - ts) <= _TTS_ECHO_WINDOW_S
+                ]
+            if end_of_turn:
+                self._turn_tts_accum = ""
             remaining_text = clean_text[streamed_text_len:] if streamed_text_len < len(clean_text) else ""
             ev_type = "response.done" if end_of_turn else "response.output.delta"
             kind = "listen" if is_listen else "speak"
@@ -728,6 +808,36 @@ class LocalOmniDuplexBridge:
             if img_path is not None:
                 img_path.unlink(missing_ok=True)
 
+    async def _maybe_rollover_context(self, last_events: list[dict[str, Any]]) -> None:
+        """Prevent llama-omni-server from going silently mute when its KV cache fills up on long sessions.
+
+        Performs a lightweight `break + update_session_config` reset between turns once chunk count
+        passes `_DEFAULT_CONTEXT_ROLLOVER_CHUNKS` while the model is idle in `listen` state.
+        """
+        if self._injected_client or not self._session_upd_body:
+            return
+        if self._chunks_since_reset < _DEFAULT_CONTEXT_ROLLOVER_CHUNKS:
+            return
+        if self._vad is not None and getattr(self._vad, "in_speech", False):
+            return
+        last_kind = last_events[-1].get("kind") if last_events else "listen"
+        if last_kind != "listen":
+            return
+        print(
+            f"[LocalOmni] Auto-rolling KV cache after {self._chunks_since_reset} chunks to keep full-duplex responsive",
+            flush=True,
+        )
+        await self._send_break("context_rollover")
+        await asyncio.sleep(0.05)
+        code, _ = await self._post_control_json(
+            "/v1/stream/update_session_config",
+            self._session_upd_body,
+            timeout_s=30.0,
+        )
+        if code == 200:
+            self._chunks_since_reset = 0
+            self._last_vision_bytes = None
+
     async def _send_break(self, reason: str = "barge_in") -> None:
         try:
             await self._client.post(
@@ -760,7 +870,8 @@ class LocalOmniDuplexBridge:
                         del pcm_buf[:_CHUNK_BYTES_1S]
                         frame_in = latest_frame_jpeg
                         latest_frame_jpeg = None
-                        await self._step_chunk(chunk, frame_in, on_event=self._send_ws)
+                        evts = await self._step_chunk(chunk, frame_in, on_event=self._send_ws)
+                        await self._maybe_rollover_context(evts)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
@@ -802,6 +913,12 @@ class LocalOmniDuplexBridge:
                 asr_ev = await self._asr.transcribe(pcm_utt, _AUDIO_IN_SR)
                 text = (getattr(asr_ev, "text", "") or "").strip()
                 if not text:
+                    return
+                stripped = _norm_for_echo(text)
+                if not stripped or _NOISE_ONLY_RE.fullmatch(stripped):
+                    return
+                if is_assistant_tts_echo(text, self._recent_tts_texts):
+                    print(f"[LocalOmni:ASR] Ignored assistant TTS echo: {text!r}", flush=True)
                     return
                 print(f"[LocalOmni:ASR] Heard: {text!r}", flush=True)
                 await self._send_ws({"type": "user_transcript", "text": text})

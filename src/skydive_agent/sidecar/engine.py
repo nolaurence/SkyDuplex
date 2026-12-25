@@ -182,6 +182,7 @@ class SidecarSession:
         self.active_app: str = ""
         self.current_task_id: str | None = None
         self.current_goal: str | None = None
+        self._last_task_reply: str | None = None
         self._preapproved_tasks: set[str] = set()
         self._pending_steers: list[str] = []
         self._queued_intents: list[tuple[str, str, str]] = []
@@ -304,17 +305,25 @@ class SidecarSession:
             }
         )
 
-    async def push_task_event(self, task_id: str, event_type: str, message: str) -> None:
-        await self.send_json(
-            {
-                "type": "task_event",
-                "taskId": task_id,
-                "event": event_type,
-                "eventType": event_type,
-                "message": message[:320],
-                "timestamp": _now_ms(),
-            }
-        )
+    async def push_task_event(
+        self,
+        task_id: str,
+        event_type: str,
+        message: str,
+        *,
+        reply: str | None = None,
+    ) -> None:
+        payload: dict[str, Any] = {
+            "type": "task_event",
+            "taskId": task_id,
+            "event": event_type,
+            "eventType": event_type,
+            "message": message[:320],
+            "timestamp": _now_ms(),
+        }
+        if reply:
+            payload["reply"] = reply[:320]
+        await self.send_json(payload)
 
     async def emit_cursor_for_command(self, cmd: ActionCommand, frame: ScreenFrame | None) -> None:
         verb = cmd.verb.lower()
@@ -383,7 +392,8 @@ class SidecarSession:
         elif ev.type == "assistant.reply":
             text = str(ev.data.get("text") or "").strip()
             if text and tid:
-                await self.push_task_event(tid, "step_done", text)
+                self._last_task_reply = text
+                await self.push_task_event(tid, "step_done", text, reply=text)
         elif ev.type == "error":
             msg = str(ev.data.get("message") or "执行发生异常")
             await self.push_status("error", msg, task_id=tid)
@@ -403,6 +413,7 @@ class SidecarSession:
             await self.push_task_event(old_tid, "aborted", f"任务已中止：{reason}")
         self.current_task_id = None
         self.current_goal = None
+        self._last_task_reply = None
 
     async def handle_user_intent(self, msg: dict[str, Any]) -> None:
         text = str(msg.get("text") or "").strip()
@@ -426,6 +437,7 @@ class SidecarSession:
     def _start_intent_task(self, task_id: str, text: str, mode: str) -> None:
         self.current_task_id = task_id
         self.current_goal = text
+        self._last_task_reply = None
         self._pending_steers.clear()
         self._task_runner = asyncio.create_task(self._execute_intent(task_id, text, mode))
 
@@ -536,8 +548,10 @@ class SidecarSession:
                     continue
 
                 if status == "completed":
-                    await self.push_task_event(task_id, "completed", f"任务完成：{text}")
-                    await self.push_status("idle", f"已完成：{text}", task_id=None)
+                    final_reply = self._last_task_reply
+                    done_msg = final_reply if final_reply else f"任务完成：{text}"
+                    await self.push_task_event(task_id, "completed", done_msg, reply=final_reply)
+                    await self.push_status("idle", final_reply or f"已完成：{text}", task_id=None)
                     completed_ok = True
                 elif status == "stopped":
                     await self.push_task_event(task_id, "aborted", "任务已中止")

@@ -250,7 +250,10 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
         if (kind === "completed" || kind === "aborted" || kind === "failed") {
           setActiveTaskId(null);
         }
-        if (msg.message?.trim()) {
+        const replyText = msg.reply?.trim();
+        if (replyText) {
+          showTransientCaption(`AI：${replyText}`, kind === "completed", 10000);
+        } else if (msg.message?.trim()) {
           showTransientCaption(msg.message, kind === "completed");
         }
         rtManager.notifyTaskEvent(msg);

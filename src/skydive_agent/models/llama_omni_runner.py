@@ -561,7 +561,7 @@ def build_cpp_server_command(
     host: str = "127.0.0.1",
     runtime_root: Path | None = None,
     gpu_layers: int = 99,
-    ctx_size: int = 8192,
+    ctx_size: int = 16384,
 ) -> tuple[list[str] | None, str, str | None]:
     """Build C++ `llama-omni-server` (for MiniCPM-o 4.5 full-duplex) or `llama-server` (for VLM GGUFs).
 

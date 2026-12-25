@@ -791,9 +791,28 @@ def test_voice_cua_intent_router_and_fast_open_app():
     assert r_cfm is not None and r_cfm["name"] == "confirm_cua" and r_cfm["arguments"]["approved"] is True
 
     # Dictation payloads containing greeting/question words must NOT be dropped by _QUESTION_ONLY_RE
-    for utter in ("输入你好", "帮我输入谢谢", "输入一下这是什么", "点那个输入框", "写个测试"):
+    for utter in (
+        "输入你好",
+        "帮我输入谢谢",
+        "输入一下这是什么",
+        "点那个输入框",
+        "写个测试",
+        "然后把第三行的那个窗口",
+        "把那个窗口关了",
+        "选第二个标签页",
+        "暂停播放",
+        "放大一点",
+    ):
         routed = classify_voice_cua_intent(utter)
         assert routed is not None and routed["name"] == "run_cua", f"Expected run_cua for {utter!r}, got {routed!r}"
+
+    # Assistant TTS echo guard
+    from skydive_agent.models.omni_bridge import is_assistant_tts_echo
+
+    recent = [("你好呀有什么可以帮您的吗", 100.0)]
+    assert is_assistant_tts_echo("好呀，有什么可以帮你。", recent, now=102.0) is True
+    assert is_assistant_tts_echo("然后把第三行的那个窗口关了", recent, now=102.0) is False
+    assert is_assistant_tts_echo("好呀，有什么可以帮你。", recent, now=115.0) is False
 
 
 def test_direct_type_fast_path_and_ui_focus_tag():
@@ -879,5 +898,52 @@ def test_sidecar_full_duplex_click_then_type_chaining_and_fast_fallback(tmp_path
             assert any(v == "type" and a.get("text") == "你好世界" for v, a in verbs)
             # Turn 2 used System 1 direct-type fast path (no extra VLM confusion call needed!)
             assert llm.call_count == 1
+
+
+def test_sidecar_preserves_say_reply_on_completed_and_broad_stop_intents(tmp_path: Path):
+    from skydive_agent.models.omni_bridge import classify_voice_cua_intent
+
+    # Natural stop phrases caught by stop_cua, while dictation "输入停止" stays run_cua
+    for stop_utt in ("但是不需要你干啥了，直接停掉了", "action也停掉", "别等了停下来"):
+        r = classify_voice_cua_intent(stop_utt)
+        assert r is not None and r["name"] == "stop_cua", f"Expected stop_cua for {stop_utt!r}, got {r!r}"
+    r_type_stop = classify_voice_cua_intent("输入停止")
+    assert r_type_stop is not None and r_type_stop["name"] == "run_cua"
+
+    class _SayOnlyLLM:
+        last_usage: dict[str, Any] = {}
+        last_ttft_ms: float | None = 5.0
+
+        def for_session(self, _sid: str) -> "_SayOnlyLLM":
+            return self
+
+        async def stream_fast_action(self, _messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+            yield 'say "今天你共用了 17,035,626 Tokens，消费 ¥2.91。"\n'
+            yield 'done "已告知今日用量"\n'
+
+        async def reflect_low_thinking(self, _messages: list[dict[str, Any]]) -> LLMCallResult:
+            return LLMCallResult(
+                content=json.dumps({"task_completed": True, "should_continue": False, "next_action_plan": ""}),
+                elapsed_ms=2.0,
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    app = _make_test_app(tmp_path, llm=_SayOnlyLLM())
+    with TestClient(app) as client:
+        with client.websocket_connect("/v1/sidecar") as ws:
+            _ = ws.receive_json()
+            ws.send_json({"type": "user_intent", "id": "t_say_1", "text": "帮我看一下今天用了多少token", "mode": "auto"})
+            completed_ev = None
+            for _ in range(15):
+                m = ws.receive_json()
+                if m.get("type") == "task_event" and m.get("taskId") == "t_say_1" and m.get("event") == "completed":
+                    completed_ev = m
+                    break
+            assert completed_ev is not None
+            assert "17,035,626 Tokens" in completed_ev["message"]
+            assert completed_ev.get("reply") == "今天你共用了 17,035,626 Tokens，消费 ¥2.91。"
+
 
 
