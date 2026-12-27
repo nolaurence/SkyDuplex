@@ -95,7 +95,7 @@ class PostActionReflector:
         history_bounds: tuple[str, str] | None = None,
         session_index: str = "",
         frame_warning: str = "",
-        coord_space: str = "1000",
+        coord_space: str = "pixel",
         ui_elements_note: str = "",
     ) -> ReflectionReport:
         executed = "\n".join(
@@ -103,7 +103,7 @@ class PostActionReflector:
             for r in action_results
         ) or "- (no commands executed)"
 
-        is_pixel = (coord_space or "1000").strip().lower() == "pixel"
+        is_pixel = (coord_space or "pixel").strip().lower() == "pixel"
         if post_action_frame is not None:
             coord_hint = (
                 f"use pixel coordinates X in 0..{post_action_frame.width}, Y in 0..{post_action_frame.height}"
@@ -136,9 +136,9 @@ class PostActionReflector:
             bounds_note = ""
         loop_block = f"\nWARNING: {loop_note}\n" if loop_note else "\n"
         plan_coord_hint = (
-            "with exact pixel coordinates for the immediate next step"
+            "prefer `@eN` ref from Active UI elements if listed, otherwise exact pixel coordinates for the immediate next step"
             if is_pixel
-            else "with exact normalized 0..1000 coordinates for the immediate next step"
+            else "prefer `@eN` ref from Active UI elements if listed, otherwise exact normalized 0..1000 coordinates for the immediate next step"
         )
         reflect_prompt = (
             f"[MODE: LOW_THINK_REFLECT]\n"

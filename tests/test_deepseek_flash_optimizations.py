@@ -15,10 +15,14 @@ from PIL import Image
 
 from skydive_agent.actions import ui_tree as ui_tree_mod
 from skydive_agent.actions.executor import DryRunExecutor, coords_to_logical
+from skydive_agent.actions.parser import LineActionParser, parse_action_line
 from skydive_agent.actions.ui_tree import (
     UIElementNode,
+    UIElementsSnapshot,
     capture_active_ui_elements,
     format_ui_elements_summary,
+    format_ui_elements_with_refs,
+    parse_ui_refs_from_text,
     project_ui_point,
 )
 from skydive_agent.actions.windows_executor import map_windows_coords
@@ -299,19 +303,22 @@ def test_ui_tree_projection_and_summary_for_1000_and_pixel():
     assert project_ui_point(720.0, 450.0, display_bounds=bounds, coord_space="1000", frame=frame) == (500, 500)
     assert project_ui_point(720.0, 450.0, display_bounds=bounds, coord_space="pixel", frame=frame) == (512, 320)
 
-    summary_1000 = format_ui_elements_summary(
-        nodes, display_bounds=bounds, coord_space="1000", frame=frame, active_app="Chrome", max_nodes=80
+    summary_1000, refs_1000 = format_ui_elements_with_refs(
+        nodes, display_bounds=bounds, coord_space="1000", frame=frame, active_app="Chrome", max_nodes=80, snapshot_id="s1"
     )
     assert "coords=0..1000" in summary_1000
     assert "count=2" in summary_1000
-    assert '- button "登录" @(500,500)' in summary_1000
-    assert '- textfield "搜索框" @(250,100)' in summary_1000
+    assert '- @e1 button "登录" @(500,500)' in summary_1000
+    assert '- @e2 textfield "搜索框" @(250,100)' in summary_1000
+    assert refs_1000["e1"].x == 500 and refs_1000["e1"].y == 500
+    assert refs_1000["e1"].cx == 720.0 and refs_1000["e1"].cy == 450.0
+    assert refs_1000["e2"].label == "搜索框" and refs_1000["e2"].snapshot_id == "s1"
 
     summary_px = format_ui_elements_summary(
         nodes, display_bounds=bounds, coord_space="pixel", frame=frame, active_app="Chrome", max_nodes=80
     )
     assert "coords=pixel 1024x640" in summary_px
-    assert '- button "登录" @(512,320)' in summary_px
+    assert '- @e1 button "登录" @(512,320)' in summary_px
 
 
 def test_macos_ax_tree_collection_and_untrusted_fallback(monkeypatch):
@@ -385,7 +392,7 @@ def test_macos_ax_tree_collection_and_untrusted_fallback(monkeypatch):
     assert snap.window_title == "Main Window"
     assert [(e.role, e.label) for e in snap.elements] == [("button", "Submit"), ("tab", "Settings")]
     text = snap.format_summary(coord_space="1000")
-    assert '- button "Submit" @(500,500)' in text
+    assert '- @e1 button "Submit" @(500,500)' in text
     assert "Hidden" not in text
 
     # Untrusted Accessibility -> silent empty fallback (never raises)
@@ -440,7 +447,7 @@ def test_windows_uia_collection_and_missing_dependency_fallback(monkeypatch):
     snap = capture_active_ui_elements(target="windows", max_nodes=80, timeout_ms=150)
     assert [(e.role, e.label) for e in snap.elements] == [("button", "Search"), ("textfield", "Address Bar")]
     summary = snap.format_summary(coord_space="1000")
-    assert '- button "Search" @(500,500)' in summary
+    assert '- @e1 button "Search" @(500,500)' in summary
     assert "Offscreen Link" not in summary
 
     # Missing uiautomation package -> silent empty fallback
@@ -529,3 +536,121 @@ def test_runtime_attaches_ui_elements_to_fast_and_reflect_prompts(tmp_path: Path
     assert "normalized 0..1000" in captured_fast_texts[0]
     assert captured_reflect_texts and '- button "发送" @(500,500)' in captured_reflect_texts[0]
     assert "normalized 0..1000" in captured_reflect_texts[0]
+
+
+# ---------------------------------------------------------------------------
+# @eN element-ref parsing, exact display-coord execution, and STALE_REF guard
+# ---------------------------------------------------------------------------
+def test_parser_element_ref_commands():
+    assert parse_action_line("click @e12") == ActionCommand(
+        verb="click", args={"ref": "e12"}, raw="click @e12", emitted_at=pytest.approx(time.time(), abs=5.0)
+    )
+    c_right = parse_action_line("click @e4 right")
+    assert c_right is not None and c_right.verb == "click" and c_right.args == {"ref": "e4", "button": "right"}
+    c_dbl = parse_action_line("double_click [e7]")
+    assert c_dbl is not None and c_dbl.verb == "double_click" and c_dbl.args == {"ref": "e7"}
+    c_rc = parse_action_line("right_click @s3:e9")
+    assert c_rc is not None and c_rc.verb == "right_click" and c_rc.args == {"ref": "e9"}
+    c_mv = parse_action_line("move e2")
+    assert c_mv is not None and c_mv.verb == "move" and c_mv.args == {"ref": "e2"}
+    c_sc = parse_action_line("scroll @e5 0 240")
+    assert c_sc is not None and c_sc.verb == "scroll" and c_sc.args == {"ref": "e5", "dx": 0, "dy": 240}
+    c_drag_rr = parse_action_line("drag @e1 @e2")
+    assert c_drag_rr is not None and c_drag_rr.verb == "drag" and c_drag_rr.args == {"ref": "e1", "ref2": "e2"}
+    c_drag_rp = parse_action_line("drag @e1 640 360")
+    assert c_drag_rp is not None and c_drag_rp.args == {"ref": "e1", "x2": 640, "y2": 360}
+    c_drag_pr = parse_action_line("drag 100 200 @e3")
+    assert c_drag_pr is not None and c_drag_pr.args == {"x1": 100, "y1": 200, "ref2": "e3"}
+
+    # DSML block with ref parameter
+    p = LineActionParser()
+    cmds = p.feed('<|DSML|invoke name="click"><|DSML|parameter name="ref">@e8</|DSML|parameter></|DSML|invoke>\n')
+    assert len(cmds) == 1 and cmds[0].verb == "click" and cmds[0].args == {"ref": "e8"}
+
+
+def test_runtime_resolves_element_refs_and_blocks_stale_refs(tmp_path: Path):
+    executed_cmds: list[ActionCommand] = []
+
+    class _RecordingExecutor:
+        async def execute(self, cmd: ActionCommand, frame: ScreenFrame | None):
+            from skydive_agent.types import ActionResult
+
+            executed_cmds.append(cmd)
+            return ActionResult(command=cmd, ok=True, elapsed_ms=1.0, simulated=True)
+
+    class _RefLLM:
+        def __init__(self) -> None:
+            self.last_usage: dict[str, Any] = {}
+            self.last_ttft_ms: float | None = 5.0
+            self.step_calls = 0
+
+        async def stream_fast_action(self, messages: list[dict[str, Any]]) -> AsyncIterator[str]:
+            self.step_calls += 1
+            if self.step_calls == 1:
+                yield "click @e99\n"  # stale/missing ref -> must fail closed without clicking!
+            else:
+                yield 'click @e1\ndone "clicked"\n'
+
+        async def reflect_low_thinking(self, messages: list[dict[str, Any]]) -> LLMCallResult:
+            return LLMCallResult(
+                content='{"task_completed": true, "should_continue": false, "next_action_plan": ""}',
+                elapsed_ms=10.0,
+            )
+
+        async def aclose(self) -> None:
+            return None
+
+    # Use a real UIElementsSnapshot with 4K display bounds (3840x2160) & 1280x720 screenshot
+    snap = UIElementsSnapshot(
+        elements=[
+            UIElementNode(role="taskbar", label="T3 Code", cx=1057.0, cy=2118.0, width=76.0, height=84.0),
+        ],
+        display_bounds=(0.0, 0.0, 3840.0, 2160.0),
+        active_app="Explorer",
+    )
+
+    cfg = AppConfig(
+        vad=VADConfig(backend="energy"),
+        agent=AgentConfig(dry_run=False, reflect_mode="turbo", coord_space="pixel", ui_tree_enabled=True, post_action_settle_ms=0),
+    )
+    rt = SkyDiveRuntime(
+        cfg,
+        llm=_RefLLM(),
+        asr=MockASR(),
+        executor=_RecordingExecutor(),
+        history=HistoryStore(tmp_path / "runs", session_id="ref-resolve"),
+        frame_provider=lambda seq: ScreenFrame(jpeg_bytes=_sample_jpeg(1280, 720), width=1280, height=720, seq=seq),
+    )
+    # Monkeypatch UI snapshot capture to return our 4K snapshot
+    async def _fake_snap() -> UIElementsSnapshot:
+        return snap
+
+    rt._capture_ui_tree_snapshot = _fake_snap  # type: ignore[method-assign]
+
+    res = asyncio.run(rt.submit_text("点击任务栏 T3 Code", wait=True))
+    assert res["status"] == "completed"
+
+    # Step 1 emitted click @e99 -> STALE_REF error, NEVER reached executor!
+    step1_actions = res["steps"][0]["actions"]
+    assert step1_actions[0]["ok"] is False
+    assert "STALE_REF" in (step1_actions[0]["error"] or "")
+
+    # Step 2 emitted click @e1 -> resolved both projected pixel coords AND exact 4K display coords!
+    click_cmds = [c for c in executed_cmds if c.verb == "click"]
+    assert len(click_cmds) == 1
+    assert click_cmds[0].args["ref"] == "e1"
+    assert click_cmds[0].args["ref_label"] == "T3 Code"
+    assert click_cmds[0].args["x"] == 352 and click_cmds[0].args["y"] == 706
+    assert click_cmds[0].args["display_x"] == 1057.0 and click_cmds[0].args["display_y"] == 2118.0
+
+
+def test_parse_ui_refs_from_text_roundtrip():
+    txt = (
+        'Active UI elements (app=Chrome, coords=pixel 1280x720, count=2):\n'
+        '- @e1 button "发送" @(640,360)\n'
+        '- @e2 textfield "输入" @(320,600) [focused]\n'
+    )
+    refs = parse_ui_refs_from_text(txt)
+    assert set(refs.keys()) == {"e1", "e2"}
+    assert refs["e1"].x == 640 and refs["e1"].y == 360 and refs["e1"].label == "发送"
+    assert refs["e2"].focused is True and refs["e2"].role == "textfield"

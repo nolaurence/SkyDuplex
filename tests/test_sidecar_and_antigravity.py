@@ -849,8 +849,8 @@ def test_direct_type_fast_path_and_ui_focus_tag():
         display_bounds=(0.0, 0.0, 1000.0, 1000.0),
         coord_space="1000",
     )
-    assert '- textfield "搜索" @(500,120) [focused]' in summary
-    assert '- button "提交" @(620,120)\n' in summary or summary.endswith('- button "提交" @(620,120)\n')
+    assert '- @e1 textfield "搜索" @(500,120) [focused]' in summary
+    assert '- @e2 button "提交" @(620,120)\n' in summary or summary.endswith('- @e2 button "提交" @(620,120)\n')
 
 
 def test_sidecar_full_duplex_click_then_type_chaining_and_fast_fallback(tmp_path: Path):

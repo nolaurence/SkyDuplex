@@ -388,6 +388,15 @@ class MacOSExecutor:
         def _pt(x: Any, y: Any) -> tuple[float, float]:
             return coords_to_logical(x, y, frame=frame, bounds=bounds, coord_space=self.coord_space)
 
+        def _cmd_pt(x_key: str = "x", y_key: str = "y", dx_key: str = "display_x", dy_key: str = "display_y") -> tuple[float, float]:
+            if dx_key in args and dy_key in args:
+                ox, oy, bw, bh = bounds
+                return (
+                    max(ox, min(ox + max(1.0, bw) - 1.0, float(args[dx_key]))),
+                    max(oy, min(oy + max(1.0, bh) - 1.0, float(args[dy_key]))),
+                )
+            return _pt(args[x_key], args[y_key])
+
         def _post_mouse(ev_type: int, px: float, py: float, btn: int, click_state: int = 1) -> None:
             ev = Quartz.CGEventCreateMouseEvent(None, ev_type, (px, py), btn)
             Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGEventSourceUserData, SYNTHETIC_EVENT_TAG)
@@ -396,12 +405,12 @@ class MacOSExecutor:
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
 
         if verb == "move":
-            px, py = _pt(args["x"], args["y"])
+            px, py = _cmd_pt()
             _post_mouse(Quartz.kCGEventMouseMoved, px, py, Quartz.kCGMouseButtonLeft)
             return
 
         if verb == "click":
-            px, py = _pt(args["x"], args["y"])
+            px, py = _cmd_pt()
             button = str(args.get("button", "left")).lower()
             _post_mouse(Quartz.kCGEventMouseMoved, px, py, Quartz.kCGMouseButtonLeft)
             time.sleep(0.015)
@@ -420,7 +429,7 @@ class MacOSExecutor:
             return
 
         if verb == "right_click":
-            px, py = _pt(args["x"], args["y"])
+            px, py = _cmd_pt()
             _post_mouse(Quartz.kCGEventMouseMoved, px, py, Quartz.kCGMouseButtonLeft)
             time.sleep(0.015)
             _post_mouse(Quartz.kCGEventRightMouseDown, px, py, Quartz.kCGMouseButtonRight)
@@ -429,7 +438,7 @@ class MacOSExecutor:
             return
 
         if verb == "double_click":
-            px, py = _pt(args["x"], args["y"])
+            px, py = _cmd_pt()
             _post_mouse(Quartz.kCGEventMouseMoved, px, py, Quartz.kCGMouseButtonLeft)
             time.sleep(0.015)
             _post_mouse(Quartz.kCGEventLeftMouseDown, px, py, Quartz.kCGMouseButtonLeft, click_state=1)
@@ -440,8 +449,8 @@ class MacOSExecutor:
             return
 
         if verb == "drag":
-            x1, y1 = _pt(args["x1"], args["y1"])
-            x2, y2 = _pt(args["x2"], args["y2"])
+            x1, y1 = _cmd_pt("x1", "y1", "display_x1", "display_y1")
+            x2, y2 = _cmd_pt("x2", "y2", "display_x2", "display_y2")
             _post_mouse(Quartz.kCGEventMouseMoved, x1, y1, Quartz.kCGMouseButtonLeft)
             time.sleep(0.02)
             _post_mouse(Quartz.kCGEventLeftMouseDown, x1, y1, Quartz.kCGMouseButtonLeft)
@@ -526,19 +535,19 @@ class MacOSExecutor:
             return
 
         if verb == "mouse_down":
-            px, py = _pt(args["x"], args["y"])
+            px, py = _cmd_pt()
             _post_mouse(Quartz.kCGEventMouseMoved, px, py, Quartz.kCGMouseButtonLeft)
             time.sleep(0.01)
             _post_mouse(Quartz.kCGEventLeftMouseDown, px, py, Quartz.kCGMouseButtonLeft)
             return
 
         if verb == "mouse_up":
-            px, py = _pt(args["x"], args["y"])
+            px, py = _cmd_pt()
             _post_mouse(Quartz.kCGEventLeftMouseUp, px, py, Quartz.kCGMouseButtonLeft)
             return
 
         if verb == "scroll":
-            px, py = _pt(args["x"], args["y"])
+            px, py = _cmd_pt()
             dx = int(args.get("dx", 0))
             dy = int(args.get("dy", 0))
             _post_mouse(Quartz.kCGEventMouseMoved, px, py, Quartz.kCGMouseButtonLeft)

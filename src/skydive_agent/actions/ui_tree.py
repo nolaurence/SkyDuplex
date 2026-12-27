@@ -7,8 +7,12 @@ back to screenshot-only mode on timeout, missing permissions, or unsupported pla
 from __future__ import annotations
 
 import collections
+import ctypes
+import itertools
+import math
 import re
 import sys
+import threading
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -18,6 +22,13 @@ from .executor import get_macos_logical_bounds, normalize_device_target
 from .windows_executor import get_windows_primary_bounds
 
 _WS_RE = re.compile(r"\s+")
+_UI_LINE_REF_RE = re.compile(
+    r"^\s*-\s+(?:@?(?:s[0-9a-zA-Z]+:)?(?P<ref>e\d+)\s+)?"
+    r"(?P<role>[a-zA-Z0-9_-]+)\s*"
+    r'(?:"(?P<label>[^"]*)")?\s*'
+    r"@\(\s*(?P<x>-?\d+)\s*,\s*(?P<y>-?\d+)\s*\)"
+)
+_SNAPSHOT_COUNTER = itertools.count(1)
 
 # macOS AXRole -> concise normalized role name
 _MACOS_INTERACTIVE_ROLES: dict[str, str] = {
@@ -69,6 +80,7 @@ _MACOS_CONTAINER_ROLES: frozenset[str] = frozenset({
 # Windows UIA ControlTypeName -> concise normalized role name
 _WINDOWS_INTERACTIVE_ROLES: dict[str, str] = {
     "ButtonControl": "button",
+    "ToggleButtonControl": "button",
     "SplitButtonControl": "button",
     "HyperlinkControl": "link",
     "EditControl": "textfield",
@@ -82,6 +94,57 @@ _WINDOWS_INTERACTIVE_ROLES: dict[str, str] = {
     "ListItemControl": "listitem",
     "TreeItemControl": "treeitem",
 }
+
+_TASKBAR_BUTTON_TYPES: frozenset[str] = frozenset({
+    "ButtonControl",
+    "ToggleButtonControl",
+    "SplitButtonControl",
+    "MenuItemControl",
+})
+
+# Windows UIA ControlType numeric IDs (for batched IUIAutomationCacheRequest traversal)
+_WIN_UIA_CT_ROLES: dict[int, str] = {
+    50000: "button",     # ButtonControl
+    50002: "checkbox",   # CheckBoxControl
+    50003: "combobox",   # ComboBoxControl
+    50004: "textfield",  # EditControl
+    50005: "link",       # HyperlinkControl
+    50007: "listitem",   # ListItemControl
+    50011: "menuitem",   # MenuItemControl
+    50013: "radio",      # RadioButtonControl
+    50015: "slider",     # SliderControl
+    50019: "tab",        # TabItemControl
+    50024: "treeitem",   # TreeItemControl
+    50030: "textfield",  # DocumentControl
+    50031: "button",     # SplitButtonControl
+}
+_WIN_UIA_TASKBAR_CT: frozenset[int] = frozenset({50000, 50011, 50031})
+_WIN_UIA_LEAF_CT: frozenset[int] = frozenset({50000, 50002, 50004, 50005, 50013, 50015})
+_UIA_TREE_SCOPE_ELEMENT = 0x1
+_UIA_TREE_SCOPE_CHILDREN = 0x2
+_UIA_PROP_NAME = 30005
+_UIA_PROP_CONTROL_TYPE = 30003
+_UIA_PROP_BOUNDING_RECT = 30001
+_UIA_PROP_IS_OFFSCREEN = 30022
+_UIA_PROP_IS_ENABLED = 30010
+_UIA_PROP_HAS_KEYBOARD_FOCUS = 30008
+_UIA_PROP_CLASS_NAME = 30012
+
+_UIA_CLIENT_LOCK = threading.Lock()
+_TASKBAR_CACHE_LOCK = threading.Lock()
+_TASKBAR_CACHE_TS: float = 0.0
+_TASKBAR_CACHE_BOUNDS: tuple[float, float, float, float] | None = None
+_TASKBAR_CACHE_NODES: list[UIElementNode] = []
+_TASKBAR_CACHE_TTL_S: float = 3.0
+
+
+def _clear_taskbar_cache() -> None:
+    """Clear the cached Windows taskbar UIA snapshot (e.g. on DPI/display change or in tests)."""
+    global _TASKBAR_CACHE_TS, _TASKBAR_CACHE_BOUNDS, _TASKBAR_CACHE_NODES
+    with _TASKBAR_CACHE_LOCK:
+        _TASKBAR_CACHE_TS = 0.0
+        _TASKBAR_CACHE_BOUNDS = None
+        _TASKBAR_CACHE_NODES = []
 
 
 @dataclass(frozen=True)
@@ -97,6 +160,23 @@ class UIElementNode:
     focused: bool = False
 
 
+@dataclass(frozen=True)
+class ResolvedUIElement:
+    """One indexed, snapshot-scoped UI element reference (`@e1`, `@e2`, ...) ready for ref-based actions."""
+
+    ref: str
+    role: str
+    label: str
+    x: int
+    y: int
+    cx: float
+    cy: float
+    width: float = 0.0
+    height: float = 0.0
+    focused: bool = False
+    snapshot_id: str = ""
+
+
 @dataclass
 class UIElementsSnapshot:
     elements: list[UIElementNode] = field(default_factory=list)
@@ -105,6 +185,25 @@ class UIElementsSnapshot:
     window_title: str = ""
     elapsed_ms: float = 0.0
     truncated: bool = False
+    snapshot_id: str = field(default_factory=lambda: f"s{next(_SNAPSHOT_COUNTER)}")
+
+    def build_prompt_and_refs(
+        self,
+        *,
+        coord_space: str = "1000",
+        frame: ScreenFrame | None = None,
+        max_nodes: int = 80,
+    ) -> tuple[str, dict[str, ResolvedUIElement]]:
+        return format_ui_elements_with_refs(
+            self.elements,
+            display_bounds=self.display_bounds,
+            coord_space=coord_space,
+            frame=frame,
+            active_app=self.active_app,
+            window_title=self.window_title,
+            max_nodes=max_nodes,
+            snapshot_id=self.snapshot_id,
+        )
 
     def format_summary(
         self,
@@ -113,15 +212,12 @@ class UIElementsSnapshot:
         frame: ScreenFrame | None = None,
         max_nodes: int = 80,
     ) -> str:
-        return format_ui_elements_summary(
-            self.elements,
-            display_bounds=self.display_bounds,
+        summary, _ = self.build_prompt_and_refs(
             coord_space=coord_space,
             frame=frame,
-            active_app=self.active_app,
-            window_title=self.window_title,
             max_nodes=max_nodes,
         )
+        return summary
 
 
 def _clean_label(raw: Any, max_len: int = 44) -> str:
@@ -143,10 +239,12 @@ def project_ui_point(
 ) -> tuple[int, int]:
     """Project display coordinates (`cx, cy` within `display_bounds`) into model coordinate space."""
     ox, oy, dw, dh = display_bounds
-    dw = max(1.0, float(dw))
-    dh = max(1.0, float(dh))
-    nx = max(0.0, min(1.0, (float(cx) - float(ox)) / dw))
-    ny = max(0.0, min(1.0, (float(cy) - float(oy)) / dh))
+    cx_f = float(cx) if math.isfinite(float(cx)) else float(ox)
+    cy_f = float(cy) if math.isfinite(float(cy)) else float(oy)
+    dw = max(1.0, float(dw) if math.isfinite(float(dw)) else 1.0)
+    dh = max(1.0, float(dh) if math.isfinite(float(dh)) else 1.0)
+    nx = max(0.0, min(1.0, (cx_f - float(ox)) / dw))
+    ny = max(0.0, min(1.0, (cy_f - float(oy)) / dh))
 
     if (coord_space or "").strip().lower() == "pixel":
         if frame is not None and frame.width > 0 and frame.height > 0:
@@ -159,7 +257,7 @@ def project_ui_point(
     return (int(round(nx * 1000.0)), int(round(ny * 1000.0)))
 
 
-def format_ui_elements_summary(
+def format_ui_elements_with_refs(
     elements: list[UIElementNode],
     *,
     display_bounds: tuple[float, float, float, float],
@@ -168,10 +266,11 @@ def format_ui_elements_summary(
     active_app: str = "",
     window_title: str = "",
     max_nodes: int = 80,
-) -> str:
-    """Format visible UI elements into a compact prompt block with coordinates in the active coord_space."""
+    snapshot_id: str = "",
+) -> tuple[str, dict[str, ResolvedUIElement]]:
+    """Format visible UI elements into a compact `@eN`-indexed prompt block and return the ref map."""
     if not elements or max_nodes <= 0:
-        return ""
+        return "", {}
 
     cs = (coord_space or "1000").strip().lower()
     coord_label = (
@@ -181,6 +280,7 @@ def format_ui_elements_summary(
     )
 
     lines: list[str] = []
+    ref_map: dict[str, ResolvedUIElement] = {}
     seen: set[tuple[str, str, int, int]] = set()
     for node in elements:
         if len(lines) >= max_nodes:
@@ -197,14 +297,28 @@ def format_ui_elements_summary(
         if dedup_key in seen:
             continue
         seen.add(dedup_key)
+        ref = f"e{len(lines) + 1}"
+        ref_map[ref] = ResolvedUIElement(
+            ref=ref,
+            role=node.role,
+            label=label,
+            x=px,
+            y=py,
+            cx=node.cx,
+            cy=node.cy,
+            width=node.width,
+            height=node.height,
+            focused=node.focused,
+            snapshot_id=snapshot_id,
+        )
         focus_tag = " [focused]" if node.focused else ""
         if label:
-            lines.append(f'- {node.role} "{label}" @({px},{py}){focus_tag}')
+            lines.append(f'- @{ref} {node.role} "{label}" @({px},{py}){focus_tag}')
         else:
-            lines.append(f"- {node.role} @({px},{py}){focus_tag}")
+            lines.append(f"- @{ref} {node.role} @({px},{py}){focus_tag}")
 
     if not lines:
-        return ""
+        return "", {}
 
     meta_parts: list[str] = []
     if active_app:
@@ -213,8 +327,61 @@ def format_ui_elements_summary(
         meta_parts.append(f'win="{_clean_label(window_title, 40)}"')
     meta_parts.append(f"coords={coord_label}")
     meta_parts.append(f"count={len(lines)}")
-    header = f"Active UI elements ({', '.join(meta_parts)}):"
-    return header + "\n" + "\n".join(lines) + "\n"
+    header = (
+        f"Active UI elements ({', '.join(meta_parts)}; "
+        "prefer `@eN` in click/double_click/right_click/move/scroll/drag):"
+    )
+    return header + "\n" + "\n".join(lines) + "\n", ref_map
+
+
+def format_ui_elements_summary(
+    elements: list[UIElementNode],
+    *,
+    display_bounds: tuple[float, float, float, float],
+    coord_space: str = "1000",
+    frame: ScreenFrame | None = None,
+    active_app: str = "",
+    window_title: str = "",
+    max_nodes: int = 80,
+) -> str:
+    """Format visible UI elements into a compact prompt block with `@eN` refs and coordinates."""
+    summary, _ = format_ui_elements_with_refs(
+        elements,
+        display_bounds=display_bounds,
+        coord_space=coord_space,
+        frame=frame,
+        active_app=active_app,
+        window_title=window_title,
+        max_nodes=max_nodes,
+    )
+    return summary
+
+
+def parse_ui_refs_from_text(text: str) -> dict[str, ResolvedUIElement]:
+    """Extract `@eN` element references from a pre-formatted `Active UI elements` summary string."""
+    refs: dict[str, ResolvedUIElement] = {}
+    if not text:
+        return refs
+    for line in text.splitlines():
+        m = _UI_LINE_REF_RE.match(line)
+        if not m:
+            continue
+        ref = (m.group("ref") or "").lower()
+        if not ref:
+            continue
+        x = int(m.group("x"))
+        y = int(m.group("y"))
+        refs[ref] = ResolvedUIElement(
+            ref=ref,
+            role=m.group("role").strip(),
+            label=(m.group("label") or "").strip(),
+            x=x,
+            y=y,
+            cx=float(x),
+            cy=float(y),
+            focused="[focused]" in line,
+        )
+    return refs
 
 
 def _in_visible_bounds(
@@ -224,9 +391,13 @@ def _in_visible_bounds(
     h: float,
     bounds: tuple[float, float, float, float],
 ) -> tuple[bool, float, float]:
+    if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(w) and math.isfinite(h)):
+        return False, 0.0, 0.0
     if w <= 1.0 or h <= 1.0:
         return False, 0.0, 0.0
     ox, oy, dw, dh = bounds
+    if not (math.isfinite(ox) and math.isfinite(oy) and math.isfinite(dw) and math.isfinite(dh)):
+        return False, 0.0, 0.0
     cx = x + w * 0.5
     cy = y + h * 0.5
     if cx < ox or cx > ox + dw or cy < oy or cy > oy + dh:
@@ -384,13 +555,291 @@ def _capture_macos_ui_elements(
     )
 
 
+def _clean_taskbar_label(raw: Any, max_len: int = 38) -> str:
+    """Keep only the concise first line of Windows taskbar/tray button names (strips multi-line tooltips)."""
+    if raw is None:
+        return ""
+    first_line = str(raw).splitlines()[0] if str(raw) else ""
+    return _clean_label(first_line, max_len=max_len)
+
+
+def _get_windows_uia_com_client(auto: Any) -> Any | None:
+    """Return the raw `IUIAutomation` COM pointer when the real `uiautomation` package is loaded."""
+    if not getattr(auto, "__file__", None):
+        return None
+    try:
+        from uiautomation import uiautomation as uia_mod  # type: ignore[import-not-found]
+
+        with _UIA_CLIENT_LOCK:
+            client = uia_mod._AutomationClient.instance()
+            return getattr(client, "IUIAutomation", None)
+    except Exception:
+        return None
+
+
+def _build_uia_cache_request(uia: Any) -> Any:
+    cr = uia.CreateCacheRequest()
+    for prop in (
+        _UIA_PROP_NAME,
+        _UIA_PROP_CONTROL_TYPE,
+        _UIA_PROP_BOUNDING_RECT,
+        _UIA_PROP_IS_OFFSCREEN,
+        _UIA_PROP_IS_ENABLED,
+        _UIA_PROP_HAS_KEYBOARD_FOCUS,
+        _UIA_PROP_CLASS_NAME,
+    ):
+        cr.AddProperty(prop)
+    cr.TreeScope = _UIA_TREE_SCOPE_ELEMENT
+    return cr
+
+
+def _walk_uia_hwnd_cached(
+    uia: Any,
+    hwnd: int,
+    bounds: tuple[float, float, float, float],
+    *,
+    cr: Any,
+    true_cond: Any,
+    max_nodes: int,
+    deadline: float,
+    max_depth: int,
+    max_visited: int,
+    taskbar_mode: bool = False,
+    skip_own_titles: bool = False,
+) -> tuple[list[UIElementNode], str, str, bool]:
+    """Fast batched-COM BFS via `FindAllBuildCache(TreeScope_Children)` (4-6x faster than per-property RPC)."""
+    root = uia.ElementFromHandleBuildCache(hwnd, cr)
+    if root is None:
+        return [], "", "", False
+
+    win_title = _clean_label(getattr(root, "CachedName", ""), 48)
+    app_name = _clean_label(getattr(root, "CachedClassName", ""), 32) or win_title
+    if skip_own_titles and win_title.lower() in ("skyduplex", "miniskydive"):
+        return [], app_name, win_title, False
+
+    nodes: list[UIElementNode] = []
+    queue: collections.deque[tuple[Any, int]] = collections.deque([(root, 0)])
+    visited = 0
+    truncated = False
+    child_cap = 48 if taskbar_mode else 64
+
+    while queue and len(nodes) < max_nodes:
+        if time.perf_counter() >= deadline or visited >= max_visited:
+            truncated = True
+            break
+        el, depth = queue.popleft()
+        visited += 1
+        try:
+            ctype = int(getattr(el, "CachedControlType", 0) or 0)
+            offscreen = bool(getattr(el, "CachedIsOffscreen", False))
+            enabled = getattr(el, "CachedIsEnabled", True) is not False
+        except Exception:
+            continue
+
+        # Skip invisible container subtrees (hidden tabs / collapsed panels) except root
+        if depth > 0 and offscreen:
+            continue
+
+        if taskbar_mode:
+            if ctype in _WIN_UIA_TASKBAR_CT and not offscreen and enabled:
+                try:
+                    rect = el.CachedBoundingRectangle
+                    left, top, right, bottom = float(rect.left), float(rect.top), float(rect.right), float(rect.bottom)
+                    ok_vis, cx, cy = _in_visible_bounds(left, top, right - left, bottom - top, bounds)
+                    if ok_vis:
+                        label = _clean_taskbar_label(getattr(el, "CachedName", ""))
+                        if label:
+                            nodes.append(
+                                UIElementNode(
+                                    role="taskbar",
+                                    label=label,
+                                    cx=cx,
+                                    cy=cy,
+                                    width=right - left,
+                                    height=bottom - top,
+                                    focused=False,
+                                )
+                            )
+                except Exception:
+                    pass
+        else:
+            mapped_role = _WIN_UIA_CT_ROLES.get(ctype)
+            if mapped_role is not None and not offscreen and enabled:
+                try:
+                    rect = el.CachedBoundingRectangle
+                    left, top, right, bottom = float(rect.left), float(rect.top), float(rect.right), float(rect.bottom)
+                    rw, rh = right - left, bottom - top
+                    ok_vis, cx, cy = _in_visible_bounds(left, top, rw, rh, bounds)
+                    if ok_vis:
+                        label = _clean_label(getattr(el, "CachedName", ""))
+                        if label or mapped_role in ("textfield", "combobox", "checkbox", "slider"):
+                            focused = bool(getattr(el, "CachedHasKeyboardFocus", False))
+                            nodes.append(
+                                UIElementNode(
+                                    role=mapped_role,
+                                    label=label,
+                                    cx=cx,
+                                    cy=cy,
+                                    width=rw,
+                                    height=rh,
+                                    focused=focused,
+                                )
+                            )
+                except Exception:
+                    pass
+
+        if depth >= max_depth:
+            continue
+        if not taskbar_mode and ctype in _WIN_UIA_LEAF_CT:
+            continue
+        try:
+            children = el.FindAllBuildCache(_UIA_TREE_SCOPE_CHILDREN, true_cond, cr)
+            if children is not None:
+                n_ch = min(int(children.Length), child_cap)
+                for idx in range(n_ch):
+                    if time.perf_counter() >= deadline:
+                        truncated = True
+                        break
+                    queue.append((children.GetElement(idx), depth + 1))
+        except Exception:
+            continue
+
+    return nodes, app_name, win_title, truncated
+
+
+def _capture_windows_taskbar_elements(
+    auto: Any,
+    bounds: tuple[float, float, float, float],
+    *,
+    max_nodes: int = 26,
+    timeout_ms: int = 160,
+    cache_ttl_s: float = _TASKBAR_CACHE_TTL_S,
+    uia: Any | None = None,
+    cr: Any | None = None,
+    true_cond: Any | None = None,
+    overall_deadline: float | None = None,
+) -> list[UIElementNode]:
+    """Capture visible Windows taskbar & system-tray buttons (`Shell_TrayWnd`) with short TTL caching."""
+    global _TASKBAR_CACHE_TS, _TASKBAR_CACHE_BOUNDS, _TASKBAR_CACHE_NODES
+    if sys.platform != "win32" or max_nodes <= 0:
+        return []
+    now = time.monotonic()
+    with _TASKBAR_CACHE_LOCK:
+        if (
+            cache_ttl_s > 0
+            and _TASKBAR_CACHE_NODES
+            and _TASKBAR_CACHE_BOUNDS == bounds
+            and (now - _TASKBAR_CACHE_TS) <= cache_ttl_s
+        ):
+            return list(_TASKBAR_CACHE_NODES[:max_nodes])
+
+    try:
+        user32 = getattr(ctypes, "windll", None)
+        user32 = getattr(user32, "user32", None)
+        if user32 is None or not hasattr(user32, "FindWindowW"):
+            return []
+        hwnd = int(user32.FindWindowW("Shell_TrayWnd", None) or 0)
+        if not hwnd:
+            return []
+    except Exception:
+        return []
+
+    deadline = time.perf_counter() + max(0.02, float(timeout_ms) / 1000.0)
+    if overall_deadline is not None:
+        deadline = min(deadline, overall_deadline)
+    if time.perf_counter() >= deadline:
+        return []
+    nodes: list[UIElementNode] = []
+
+    if uia is not None and cr is not None and true_cond is not None:
+        try:
+            nodes, _, _, _ = _walk_uia_hwnd_cached(
+                uia,
+                hwnd,
+                bounds,
+                cr=cr,
+                true_cond=true_cond,
+                max_nodes=max_nodes,
+                deadline=deadline,
+                max_depth=8,
+                max_visited=240,
+                taskbar_mode=True,
+            )
+            with _TASKBAR_CACHE_LOCK:
+                _TASKBAR_CACHE_TS = time.monotonic()
+                _TASKBAR_CACHE_BOUNDS = bounds
+                _TASKBAR_CACHE_NODES = list(nodes)
+            return nodes[:max_nodes]
+        except Exception:
+            nodes = []
+
+    try:
+        tb_root = auto.ControlFromHandle(hwnd)
+        if tb_root is None:
+            return []
+    except Exception:
+        return []
+
+    queue: collections.deque[tuple[Any, int]] = collections.deque([(tb_root, 0)])
+    visited = 0
+    while queue and len(nodes) < max_nodes:
+        if time.perf_counter() >= deadline or visited >= 240:
+            break
+        ctrl, depth = queue.popleft()
+        visited += 1
+        ctype = str(getattr(ctrl, "ControlTypeName", "") or "")
+        if ctype in _TASKBAR_BUTTON_TYPES:
+            try:
+                if not bool(getattr(ctrl, "IsOffscreen", False)) and getattr(ctrl, "IsEnabled", True) is not False:
+                    rect = getattr(ctrl, "BoundingRectangle", None)
+                    if rect is not None:
+                        left = float(getattr(rect, "left", 0))
+                        top = float(getattr(rect, "top", 0))
+                        right = float(getattr(rect, "right", 0))
+                        bottom = float(getattr(rect, "bottom", 0))
+                        ok_vis, cx, cy = _in_visible_bounds(left, top, right - left, bottom - top, bounds)
+                        if ok_vis:
+                            label = _clean_taskbar_label(getattr(ctrl, "Name", ""))
+                            if label:
+                                nodes.append(
+                                    UIElementNode(
+                                        role="taskbar",
+                                        label=label,
+                                        cx=cx,
+                                        cy=cy,
+                                        width=right - left,
+                                        height=bottom - top,
+                                        focused=False,
+                                    )
+                                )
+            except Exception:
+                pass
+        if depth >= 8:
+            continue
+        try:
+            children = ctrl.GetChildren() or []
+        except Exception:
+            children = []
+        for ch in children[:48]:
+            if time.perf_counter() >= deadline:
+                break
+            queue.append((ch, depth + 1))
+
+    with _TASKBAR_CACHE_LOCK:
+        _TASKBAR_CACHE_TS = time.monotonic()
+        _TASKBAR_CACHE_BOUNDS = bounds
+        _TASKBAR_CACHE_NODES = list(nodes)
+    return nodes[:max_nodes]
+
+
 def _capture_windows_ui_elements(
     *,
     max_nodes: int = 80,
     timeout_ms: int = 150,
     max_depth: int = 10,
+    include_taskbar: bool = True,
 ) -> UIElementsSnapshot:
-    """Capture visible interactive UIA controls from the foreground Windows window (best-effort)."""
+    """Capture visible interactive UIA controls from the foreground Windows window + taskbar (best-effort)."""
     t0 = time.perf_counter()
     ox, oy, pw, ph = get_windows_primary_bounds()
     bounds = (float(ox), float(oy), float(pw), float(ph))
@@ -411,84 +860,158 @@ def _capture_windows_ui_elements(
     try:
         initializer = getattr(auto, "UIAutomationInitializerInThread", None)
         ctx = initializer(debug=False) if callable(initializer) else None
+        ctx_entered = False
         if ctx is not None:
             ctx.__enter__()
+            ctx_entered = True
+        uia: Any = None
+        cr: Any = None
+        true_cond: Any = None
+        root: Any = None
         try:
-            root = auto.GetForegroundControl()
-            if root is None:
-                return UIElementsSnapshot(
-                    display_bounds=bounds,
-                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                )
-            win_title = _clean_label(getattr(root, "Name", ""), 48)
-            app_name = _clean_label(getattr(root, "ClassName", ""), 32) or win_title
-            # Skip SkyDuplex's own floating bar so the VLM never grounds on our overlay controls
-            if win_title.lower() in ("skyduplex", "miniskydive"):
-                return UIElementsSnapshot(
-                    display_bounds=bounds,
-                    elapsed_ms=(time.perf_counter() - t0) * 1000.0,
-                )
-
-            queue: collections.deque[tuple[Any, int]] = collections.deque([(root, 0)])
-            visited = 0
-            max_visited = max(200, max_nodes * 12)
-
-            while queue and len(elements) < max_nodes:
-                if time.perf_counter() >= deadline or visited >= max_visited:
-                    truncated = True
-                    break
-                ctrl, depth = queue.popleft()
-                visited += 1
-
-                ctype = str(getattr(ctrl, "ControlTypeName", "") or "")
-                mapped_role = _WINDOWS_INTERACTIVE_ROLES.get(ctype)
-                if mapped_role is not None:
-                    try:
-                        if bool(getattr(ctrl, "IsOffscreen", False)):
-                            continue
-                        if getattr(ctrl, "IsEnabled", True) is False:
-                            continue
-                        rect = getattr(ctrl, "BoundingRectangle", None)
-                        if rect is not None:
-                            left = float(getattr(rect, "left", 0))
-                            top = float(getattr(rect, "top", 0))
-                            right = float(getattr(rect, "right", 0))
-                            bottom = float(getattr(rect, "bottom", 0))
-                            rw = right - left
-                            rh = bottom - top
-                            ok_vis, cx, cy = _in_visible_bounds(left, top, rw, rh, bounds)
-                            if ok_vis:
-                                label = _clean_label(getattr(ctrl, "Name", ""))
-                                if label or mapped_role in ("textfield", "combobox", "checkbox", "slider"):
-                                    is_focused = bool(getattr(ctrl, "HasKeyboardFocus", False))
-                                    elements.append(
-                                        UIElementNode(
-                                            role=mapped_role,
-                                            label=label,
-                                            cx=cx,
-                                            cy=cy,
-                                            width=rw,
-                                            height=rh,
-                                            focused=is_focused,
-                                        )
-                                    )
-                    except Exception:
-                        pass
-
-                if depth >= max_depth:
-                    continue
+            uia = _get_windows_uia_com_client(auto)
+            if uia is not None:
                 try:
-                    children = ctrl.GetChildren() or []
+                    cr = _build_uia_cache_request(uia)
+                    true_cond = uia.CreateTrueCondition()
                 except Exception:
-                    children = []
-                for ch in children[:64]:
-                    if time.perf_counter() >= deadline:
-                        truncated = True
-                        break
-                    queue.append((ch, depth + 1))
+                    uia = None
+                    cr = None
+                    true_cond = None
+
+            user32 = getattr(getattr(ctypes, "windll", None), "user32", None)
+            tb_hwnd = 0
+            fg_hwnd = 0
+            try:
+                if user32 is not None and hasattr(user32, "FindWindowW"):
+                    tb_hwnd = int(user32.FindWindowW("Shell_TrayWnd", None) or 0)
+                if user32 is not None and hasattr(user32, "GetForegroundWindow"):
+                    fg_hwnd = int(user32.GetForegroundWindow() or 0)
+            except Exception:
+                tb_hwnd = 0
+                fg_hwnd = 0
+
+            taskbar_nodes: list[UIElementNode] = []
+            if include_taskbar and max_nodes >= 12:
+                tb_budget = min(26, max(8, max_nodes // 3))
+                tb_timeout = min(160, max(20, int(timeout_ms * 0.45)))
+                taskbar_nodes = _capture_windows_taskbar_elements(
+                    auto,
+                    bounds,
+                    max_nodes=tb_budget,
+                    timeout_ms=tb_timeout,
+                    uia=uia,
+                    cr=cr,
+                    true_cond=true_cond,
+                    overall_deadline=deadline,
+                )
+            fg_cap = max(1, max_nodes - len(taskbar_nodes))
+
+            # Avoid walking Shell_TrayWnd twice when the taskbar itself has foreground focus.
+            fg_is_taskbar = bool(fg_hwnd and tb_hwnd and fg_hwnd == tb_hwnd and taskbar_nodes)
+            used_cached_fg = fg_is_taskbar
+            if fg_is_taskbar:
+                app_name = "Shell_TrayWnd"
+                win_title = "Taskbar"
+            elif uia is not None and cr is not None and true_cond is not None:
+                try:
+                    if fg_hwnd:
+                        fg_nodes, app_name, win_title, truncated = _walk_uia_hwnd_cached(
+                            uia,
+                            fg_hwnd,
+                            bounds,
+                            cr=cr,
+                            true_cond=true_cond,
+                            max_nodes=fg_cap,
+                            deadline=deadline,
+                            max_depth=max_depth,
+                            max_visited=max(200, fg_cap * 12),
+                            taskbar_mode=False,
+                            skip_own_titles=True,
+                        )
+                        elements.extend(fg_nodes)
+                        used_cached_fg = True
+                except Exception:
+                    used_cached_fg = False
+
+            if not used_cached_fg:
+                root = auto.GetForegroundControl()
+                if root is not None:
+                    win_title = _clean_label(getattr(root, "Name", ""), 48)
+                    app_name = _clean_label(getattr(root, "ClassName", ""), 32) or win_title
+                    # Skip SkyDuplex's own floating bar controls, but still return taskbar icons!
+                    if win_title.lower() not in ("skyduplex", "miniskydive"):
+                        queue: collections.deque[tuple[Any, int]] = collections.deque([(root, 0)])
+                        visited = 0
+                        max_visited = max(200, fg_cap * 12)
+
+                        while queue and len(elements) < fg_cap:
+                            if time.perf_counter() >= deadline or visited >= max_visited:
+                                truncated = True
+                                break
+                            ctrl, depth = queue.popleft()
+                            visited += 1
+
+                            ctype = str(getattr(ctrl, "ControlTypeName", "") or "")
+                            mapped_role = _WINDOWS_INTERACTIVE_ROLES.get(ctype)
+                            if mapped_role is not None:
+                                try:
+                                    if bool(getattr(ctrl, "IsOffscreen", False)):
+                                        continue
+                                    if getattr(ctrl, "IsEnabled", True) is False:
+                                        continue
+                                    rect = getattr(ctrl, "BoundingRectangle", None)
+                                    if rect is not None:
+                                        left = float(getattr(rect, "left", 0))
+                                        top = float(getattr(rect, "top", 0))
+                                        right = float(getattr(rect, "right", 0))
+                                        bottom = float(getattr(rect, "bottom", 0))
+                                        rw = right - left
+                                        rh = bottom - top
+                                        ok_vis, cx, cy = _in_visible_bounds(left, top, rw, rh, bounds)
+                                        if ok_vis:
+                                            label = _clean_label(getattr(ctrl, "Name", ""))
+                                            if label or mapped_role in ("textfield", "combobox", "checkbox", "slider"):
+                                                is_focused = bool(getattr(ctrl, "HasKeyboardFocus", False))
+                                                elements.append(
+                                                    UIElementNode(
+                                                        role=mapped_role,
+                                                        label=label,
+                                                        cx=cx,
+                                                        cy=cy,
+                                                        width=rw,
+                                                        height=rh,
+                                                        focused=is_focused,
+                                                    )
+                                                )
+                                except Exception:
+                                    pass
+
+                            if depth >= max_depth:
+                                continue
+                            try:
+                                children = ctrl.GetChildren() or []
+                            except Exception:
+                                children = []
+                            for ch in children[:64]:
+                                if time.perf_counter() >= deadline:
+                                    truncated = True
+                                    break
+                                queue.append((ch, depth + 1))
+
+            if taskbar_nodes:
+                elements.extend(taskbar_nodes)
         finally:
-            if ctx is not None:
-                ctx.__exit__(None, None, None)
+            # Release per-call COM wrappers BEFORE CoUninitialize() runs in ctx.__exit__().
+            root = None
+            cr = None
+            true_cond = None
+            uia = None
+            if ctx is not None and ctx_entered:
+                try:
+                    ctx.__exit__(None, None, None)
+                except Exception:
+                    pass
     except Exception:
         return UIElementsSnapshot(
             elements=elements,

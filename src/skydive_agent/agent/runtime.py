@@ -8,19 +8,16 @@ from __future__ import annotations
 
 import asyncio
 import inspect
-import io
-import math
 import time
 from typing import Any, Awaitable, Callable
 
-from PIL import Image, ImageDraw
+from PIL import Image
 
 from ..actions.bash_tool import parse_bash_directive, run_safe_bash
 from ..actions.executor import (
     ActionExecutor,
     DryRunExecutor,
     MacOSExecutor,
-    _catmull_rom_smooth,
     capture_macos_screen,
     capture_platform_screen,
     check_macos_permissions,
@@ -29,7 +26,7 @@ from ..actions.executor import (
     normalize_device_target,
 )
 from ..actions.parser import LineActionParser, match_instant_clear, match_instant_partial_prep, parse_action_line
-from ..actions.ui_tree import capture_active_ui_elements_text
+from ..actions.ui_tree import ResolvedUIElement, UIElementsSnapshot
 from ..audio.asr import FastASR, make_asr
 from ..audio.vad import StreamingVAD, make_vad
 from ..config import AppConfig
@@ -37,9 +34,28 @@ from ..context.history_store import HistoryStore, parse_recall_directive
 from ..context.memory import SharedKVCacheMemory32K
 from ..llm.antigravity_provider import SwitchableDualModeLLM
 from ..llm.client import DualModeLLM, UnifiedDualModeLLM, extract_reasoning_tokens
-from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame, format_ts
+from ..types import ActionCommand, ActionResult, EngineEvent, ReflectionDecision, ScreenFrame
+from .frame_utils import (
+    annotate_coord_ruler,
+    annotate_pointer_marker,
+    downscale_frame,
+    draw_coord_ruler_on_image,
+    sample_motion_frames,
+    visual_diff_ratio,
+)
+from .perception import (
+    FAST_OUTPUT_DIRECTIVE as _FAST_OUTPUT,
+    build_fast_action_user_text,
+    build_reflect_loop_note,
+    build_step_latency_record,
+    capture_ui_tree_note_and_refs,
+    capture_ui_tree_snapshot,
+    detect_action_cycle,
+    format_step_latency_log,
+    resolve_element_refs,
+)
 from .prompts import build_system_prompt
-from .reflector import PostActionReflector
+from .reflector import PostActionReflector, ReflectionReport
 
 EventCallback = Callable[[EngineEvent], Awaitable[None] | None]
 _OVERLAY_VERBS = frozenset({"pen", "marker", "label", "caption", "clear"})
@@ -47,10 +63,6 @@ _FAST_ATOMIC_VERBS = frozenset({"click", "double_click", "right_click", "move", 
 _EARLY_PARTIAL_SAFE_VERBS = _OVERLAY_VERBS | frozenset({
     "say", "open_app", "open_url", "move", "click", "double_click", "scroll", "wait", "noop",
 })
-_FAST_OUTPUT = (
-    "Emit exactly one GUI command, or stream the full sequence of screen overlay lines followed by done, "
-    'or reply with `say "..."` + `done` (never output `noop` to a direct user request). No thinking or prose.'
-)
 
 
 class SkyDiveRuntime:
@@ -70,13 +82,13 @@ class SkyDiveRuntime:
         if history is not None:
             self.history: HistoryStore = history
         elif self.cfg.context.persistent_desktop_memory:
-            self.history = HistoryStore(
-                self.cfg.context.runs_dir,
+            self.history = HistoryStore.from_config(
+                self.cfg.context,
                 session_id=self.cfg.context.desktop_memory_id,
                 include_legacy_sessions=True,
             )
         else:
-            self.history = HistoryStore(self.cfg.context.runs_dir)
+            self.history = HistoryStore.from_config(self.cfg.context)
         self._owns_llm = llm is None
         self._owns_asr = asr is None
         self.llm: DualModeLLM = llm or SwitchableDualModeLLM(self.cfg.llm, session_id=self.history.session_id)
@@ -130,6 +142,7 @@ class SkyDiveRuntime:
         self._live_stream_frames: list[ScreenFrame] = []
         self._live_stream_event = asyncio.Event()
         self._live_speech_event = asyncio.Event()
+        self._active_ui_refs: dict[str, ResolvedUIElement] = {}
 
     @property
     def session_id(self) -> str:
@@ -141,33 +154,7 @@ class SkyDiveRuntime:
 
     @staticmethod
     def _draw_coord_ruler_on_image(im: Image.Image) -> None:
-        """Draw subtle 100..900 edge-only coordinate ticks on top (X) & right (Y) borders.
-
-        Gives Vision LLMs exact 100-unit visual anchors on 16:9 screens without cluttering
-        the interior UI, left sidebars, top-left controls, or bottom taskbar.
-        """
-        w, h = im.size
-        if w < 640 or h < 360:
-            return
-        draw = ImageDraw.Draw(im)
-        # Top edge X-axis ticks (100..900)
-        for val in range(100, 1000, 100):
-            tx = int(round((val / 1000.0) * (w - 1)))
-            draw.line((tx, 0, tx, 7), fill=(255, 224, 64), width=1)
-            lbl = str(val)
-            bx0 = max(1, tx - 10)
-            bx1 = min(w - 2, bx0 + 21)
-            draw.rectangle((bx0, 8, bx1, 19), fill=(12, 16, 24))
-            draw.text((bx0 + 2, 9), lbl, fill=(255, 232, 110))
-        # Right edge Y-axis ticks (100..900)
-        for val in range(100, 1000, 100):
-            ty = int(round((val / 1000.0) * (h - 1)))
-            draw.line((w - 8, ty, w - 1, ty), fill=(255, 224, 64), width=1)
-            lbl = str(val)
-            by0 = max(21, ty - 5)
-            by1 = min(h - 2, by0 + 11)
-            draw.rectangle((w - 30, by0, w - 9, by1), fill=(12, 16, 24))
-            draw.text((w - 28, by0 + 1), lbl, fill=(255, 232, 110))
+        draw_coord_ruler_on_image(im)
 
     @staticmethod
     def _annotate_coord_ruler(
@@ -176,26 +163,7 @@ class SkyDiveRuntime:
         coord_space: str = "1000",
         jpeg_quality: int = 65,
     ) -> ScreenFrame | None:
-        if frame is None or (coord_space or "1000").strip().lower() == "pixel":
-            return frame
-        if frame.width < 640 or frame.height < 360:
-            return frame
-        try:
-            with Image.open(io.BytesIO(frame.jpeg_bytes)) as raw_im:
-                im = raw_im.convert("RGB")
-                SkyDiveRuntime._draw_coord_ruler_on_image(im)
-                buf = io.BytesIO()
-                im.save(buf, format="JPEG", quality=max(45, min(90, int(jpeg_quality))))
-                return ScreenFrame(
-                    jpeg_bytes=buf.getvalue(),
-                    width=im.width,
-                    height=im.height,
-                    seq=frame.seq,
-                    ts=frame.ts,
-                    mime_type="image/jpeg",
-                )
-        except Exception:
-            return frame
+        return annotate_coord_ruler(frame, coord_space=coord_space, jpeg_quality=jpeg_quality)
 
     @staticmethod
     def _annotate_pointer_marker(
@@ -206,131 +174,17 @@ class SkyDiveRuntime:
         draw_coord_ruler: bool = False,
         jpeg_quality: int = 65,
     ) -> tuple[ScreenFrame | None, tuple[int, int] | None]:
-        """Draw a compact surgical red pinpoint dot at the last pointer target and mirror desktop overlay ink strokes
-        so closed-loop verification sees exact click landing accuracy without covering adjacent buttons."""
-        if frame is None:
-            return None, None
-        pt: tuple[int, int] | None = None
-        for r in reversed(step_results):
-            v = r.command.verb.lower()
-            a = r.command.args
-            if v in ("click", "double_click", "right_click", "move", "scroll") and "x" in a and "y" in a:
-                pt = (int(a["x"]), int(a["y"]))
-                break
-            if v == "drag" and "x2" in a and "y2" in a:
-                pt = (int(a["x2"]), int(a["y2"]))
-                break
-        ink_cmds = [r.command for r in step_results if r.ok and r.command.verb.lower() in ("circle", "ellipse", "stroke")]
-        want_ruler = (
-            draw_coord_ruler
-            and (coord_space or "1000").strip().lower() != "pixel"
-            and frame.width >= 640
-            and frame.height >= 360
+        return annotate_pointer_marker(
+            frame,
+            step_results,
+            coord_space=coord_space,
+            draw_coord_ruler=draw_coord_ruler,
+            jpeg_quality=jpeg_quality,
         )
-        if pt is None and not ink_cmds and not want_ruler:
-            return frame, None
-        try:
-            with Image.open(io.BytesIO(frame.jpeg_bytes)) as raw_im:
-                im = raw_im.convert("RGB")
-                w, h = im.size
-                if want_ruler:
-                    SkyDiveRuntime._draw_coord_ruler_on_image(im)
-                draw = ImageDraw.Draw(im)
-
-                def _map_xy(x: float, y: float) -> tuple[float, float]:
-                    if coord_space == "pixel":
-                        return (max(0.0, min(float(w - 1), float(x))), max(0.0, min(float(h - 1), float(y))))
-                    return (
-                        max(0.0, min(1000.0, float(x))) / 1000.0 * max(1, w - 1),
-                        max(0.0, min(1000.0, float(y))) / 1000.0 * max(1, h - 1),
-                    )
-
-                for cmd in ink_cmds:
-                    cv = cmd.verb.lower()
-                    ca = cmd.args
-                    if cv == "circle":
-                        cx_f, cy_f = _map_xy(float(ca["cx"]), float(ca["cy"]))
-                        rx_f, _ = _map_xy(float(ca["cx"]) + float(ca["r"]), float(ca["cy"]))
-                        rad_f = max(2.0, abs(rx_f - cx_f))
-                        segs = max(16, min(72, int(ca.get("segments", 36))))
-                        pts = [(cx_f + rad_f * math.cos(2.0 * math.pi * i / segs), cy_f + rad_f * math.sin(2.0 * math.pi * i / segs)) for i in range(segs + 1)]
-                        draw.line(pts, fill=(252, 199, 46), width=5)
-                    elif cv == "ellipse":
-                        cx_f, cy_f = _map_xy(float(ca["cx"]), float(ca["cy"]))
-                        rx_f, _ = _map_xy(float(ca["cx"]) + float(ca["rx"]), float(ca["cy"]))
-                        _, ry_f = _map_xy(float(ca["cx"]), float(ca["cy"]) + float(ca["ry"]))
-                        rx_v, ry_v = max(2.0, abs(rx_f - cx_f)), max(2.0, abs(ry_f - cy_f))
-                        ang = math.radians(float(ca.get("angle", 0.0)))
-                        cs, sn = math.cos(ang), math.sin(ang)
-                        segs = max(16, min(72, int(ca.get("segments", 36))))
-                        pts = []
-                        for i in range(segs + 1):
-                            th = 2.0 * math.pi * i / segs
-                            lx, ly = rx_v * math.cos(th), ry_v * math.sin(th)
-                            pts.append((cx_f + lx * cs - ly * sn, cy_f + lx * sn + ly * cs))
-                        col = (46, 209, 122) if (cy_f > h * 0.56 and max(rx_v, ry_v) < min(w, h) * 0.11) else (245, 76, 138)
-                        draw.line(pts, fill=col, width=5)
-                    elif cv == "stroke":
-                        raw_pts = [_map_xy(float(p[0]), float(p[1])) for p in (ca.get("points") or []) if len(p) >= 2]
-                        smooth = _catmull_rom_smooth(raw_pts)
-                        if len(smooth) >= 2:
-                            dx = abs(raw_pts[-1][0] - raw_pts[0][0])
-                            dy = raw_pts[-1][1] - raw_pts[0][1]
-                            col = (46, 209, 122) if dy > max(40.0, dx * 1.1) else (56, 189, 248)
-                            draw.line(smooth, fill=col, width=5)
-
-                if pt is not None:
-                    cx_i, cy_i = int(round(_map_xy(pt[0], pt[1])[0])), int(round(_map_xy(pt[0], pt[1])[1]))
-                    # Compact surgical marker: exact 2px red pinpoint dot + thin white halo + r=6 ring + broken hairline ticks.
-                    # Keeps the click landing pixel unmistakably clear without overlapping nearby buttons 5-10px away.
-                    ring_r = 6
-                    tick_in = 4
-                    tick_out = 10
-                    draw.ellipse((cx_i - ring_r - 1, cy_i - ring_r - 1, cx_i + ring_r + 1, cy_i + ring_r + 1), outline=(255, 255, 255), width=1)
-                    draw.ellipse((cx_i - ring_r, cy_i - ring_r, cx_i + ring_r, cy_i + ring_r), outline=(255, 32, 32), width=1)
-                    draw.line((cx_i - tick_out, cy_i, cx_i - tick_in, cy_i), fill=(255, 32, 32), width=1)
-                    draw.line((cx_i + tick_in, cy_i, cx_i + tick_out, cy_i), fill=(255, 32, 32), width=1)
-                    draw.line((cx_i, cy_i - tick_out, cx_i, cy_i - tick_in), fill=(255, 32, 32), width=1)
-                    draw.line((cx_i, cy_i + tick_in, cx_i, cy_i + tick_out), fill=(255, 32, 32), width=1)
-                    draw.ellipse((cx_i - 3, cy_i - 3, cx_i + 3, cy_i + 3), fill=(255, 255, 255))
-                    draw.ellipse((cx_i - 2, cy_i - 2, cx_i + 2, cy_i + 2), fill=(255, 24, 24))
-                buf = io.BytesIO()
-                im.save(buf, format="JPEG", quality=max(45, min(90, int(jpeg_quality))))
-                return ScreenFrame(
-                    jpeg_bytes=buf.getvalue(),
-                    width=w,
-                    height=h,
-                    seq=frame.seq,
-                    ts=frame.ts,
-                    mime_type="image/jpeg",
-                ), pt
-        except Exception:
-            return frame, pt
 
     @staticmethod
     def _downscale_frame(frame: ScreenFrame, max_edge: int, jpeg_quality: int = 65) -> ScreenFrame:
-        if max_edge <= 0 or max(frame.width, frame.height) <= max_edge:
-            return frame
-        try:
-            with Image.open(io.BytesIO(frame.jpeg_bytes)) as im:
-                im = im.convert("RGB")
-                w, h = im.size
-                if max(w, h) <= max_edge:
-                    return frame
-                scale = max_edge / float(max(w, h))
-                im = im.resize((max(1, int(w * scale)), max(1, int(h * scale))), Image.Resampling.BILINEAR)
-                buf = io.BytesIO()
-                im.save(buf, format="JPEG", quality=jpeg_quality)
-                return ScreenFrame(
-                    jpeg_bytes=buf.getvalue(),
-                    width=im.width,
-                    height=im.height,
-                    seq=frame.seq,
-                    ts=frame.ts,
-                    mime_type="image/jpeg",
-                )
-        except Exception:
-            return frame
+        return downscale_frame(frame, max_edge, jpeg_quality=jpeg_quality)
 
     def _effective_settle_ms(self, step_results: list[ActionResult]) -> int:
         base_ms = max(0, int(self.cfg.agent.post_action_settle_ms))
@@ -408,32 +262,49 @@ class SkyDiveRuntime:
             build_system_prompt(self._resolved_target(), coord_space=self.cfg.agent.coord_space)
         )
 
-    async def _capture_ui_tree_note(self, frame: ScreenFrame | None) -> str:
+    async def _capture_ui_tree_snapshot(self) -> UIElementsSnapshot | None:
+        """Capture raw OS UI elements snapshot (can run in parallel with screenshot capture)."""
+        return await capture_ui_tree_snapshot(
+            enabled=self.cfg.agent.ui_tree_enabled,
+            has_custom_provider=self._ui_tree_provider is not None,
+            dry_run=self.cfg.agent.dry_run,
+            target=self._resolved_target(),
+            max_nodes=self.cfg.agent.ui_tree_max_nodes,
+            timeout_ms=self.cfg.agent.ui_tree_timeout_ms,
+        )
+
+    async def _capture_ui_tree_note_and_refs(
+        self,
+        frame: ScreenFrame | None,
+        *,
+        prefetched: UIElementsSnapshot | None = None,
+    ) -> tuple[str, dict[str, ResolvedUIElement]]:
+        """Capture compact active-window UI elements summary AND its `@eN` ref map (silently returns empty on fallback)."""
+        return await capture_ui_tree_note_and_refs(
+            frame,
+            enabled=self.cfg.agent.ui_tree_enabled,
+            custom_provider=self._ui_tree_provider,
+            dry_run=self.cfg.agent.dry_run,
+            target=self._resolved_target(),
+            max_nodes=self.cfg.agent.ui_tree_max_nodes,
+            timeout_ms=self.cfg.agent.ui_tree_timeout_ms,
+            coord_space=self.cfg.agent.coord_space,
+            prefetched=prefetched,
+        )
+
+    async def _capture_ui_tree_note(
+        self,
+        frame: ScreenFrame | None,
+        *,
+        prefetched: UIElementsSnapshot | None = None,
+    ) -> str:
         """Capture compact active-window UI elements summary (silently returns '' on fallback)."""
-        if not self.cfg.agent.ui_tree_enabled or frame is None:
-            return ""
-        if self._ui_tree_provider is not None:
-            try:
-                txt = self._ui_tree_provider(frame)
-                return str(txt or "").strip() + "\n" if txt else ""
-            except Exception:
-                return ""
-        if self.cfg.agent.dry_run:
-            return ""
-        target = self._resolved_target()
-        if target not in ("macos", "windows"):
-            return ""
-        try:
-            return await asyncio.to_thread(
-                capture_active_ui_elements_text,
-                target=target,
-                max_nodes=self.cfg.agent.ui_tree_max_nodes,
-                timeout_ms=self.cfg.agent.ui_tree_timeout_ms,
-                coord_space=self.cfg.agent.coord_space,
-                frame=frame,
-            )
-        except Exception:
-            return ""
+        txt, _ = await self._capture_ui_tree_note_and_refs(frame, prefetched=prefetched)
+        return txt
+
+    def _resolve_element_refs(self, cmd: ActionCommand) -> tuple[ActionCommand | None, str | None]:
+        """Resolve `@eN` element references against the active snapshot (fail-closed `STALE_REF` if missing)."""
+        return resolve_element_refs(cmd, self._active_ui_refs)
 
     def _build_default_executor(self) -> ActionExecutor:
         if self.cfg.agent.dry_run:
@@ -710,6 +581,7 @@ class SkyDiveRuntime:
             self._active_watch_items.clear()
         self._state = "idle"
         self._cancel_event.clear()
+        self._active_ui_refs.clear()
         self.last_action_finished_at = time.monotonic()
         if reason in ("user_esc", "user_stop") or reason.startswith("nack:"):
             self.memory.append_user(
@@ -746,6 +618,7 @@ class SkyDiveRuntime:
         self._live_stream_frames.clear()
         self._live_stream_event.clear()
         self._live_speech_event.clear()
+        self._active_ui_refs.clear()
         self._current_goal = goal
         self._state = "running"
         self.history.log_user_input(goal, source=source)
@@ -821,6 +694,7 @@ class SkyDiveRuntime:
         self._cancel_event.clear()
         self._resume_event.set()
         self._pending_partial_text = None
+        self._active_ui_refs.clear()
         self._current_goal = f"[partial] {text}"
         self._state = "early_acting"
         self.history.log_user_input(text, source="voice_partial")
@@ -872,43 +746,7 @@ class SkyDiveRuntime:
         frames: list[ScreenFrame],
         max_frames: int = 5,
     ) -> tuple[ScreenFrame | None, list[ScreenFrame]]:
-        """Select up to `max_frames` chronological frames (`primary`, `extras`) for temporal motion grounding.
-
-        Intermediate trajectory frames are compacted to 768px max-edge to minimize token overhead while
-        keeping the final live frame at full resolution for exact pixel coordinate grounding.
-        """
-        if not frames:
-            return None, []
-        if len(frames) == 1 or max_frames <= 1:
-            return frames[-1], []
-        if len(frames) <= max_frames:
-            picked = list(frames)
-        else:
-            indices = [round(i * (len(frames) - 1) / (max_frames - 1)) for i in range(max_frames)]
-            seen: set[int] = set()
-            picked = []
-            for idx in indices:
-                if idx not in seen:
-                    seen.add(idx)
-                    picked.append(frames[idx])
-        # Compact intermediate trajectory frames to 640px max-edge (~4x fewer tokens & bytes)
-        # while keeping the final live frame at full resolution for exact pixel coordinate grounding.
-        compacted: list[ScreenFrame] = []
-        for fr in picked[:-1]:
-            c = cls._downscale_frame(fr, 640, jpeg_quality=50)
-            compacted.append(
-                ScreenFrame(
-                    jpeg_bytes=c.jpeg_bytes,
-                    width=c.width,
-                    height=c.height,
-                    seq=fr.seq,
-                    ts=fr.ts,
-                    mime_type=c.mime_type,
-                    saved_path=fr.saved_path,
-                )
-            )
-        compacted.append(picked[-1])
-        return compacted[0], compacted[1:]
+        return sample_motion_frames(frames, max_frames=max_frames)
 
     def push_live_stream_update(
         self,
@@ -954,6 +792,7 @@ class SkyDiveRuntime:
 
         self._cancel_event.clear()
         self._resume_event.set()
+        self._active_ui_refs.clear()
         self._current_goal = "[proactive screen watch]"
         self._state = "watching"
         self._active_task = asyncio.create_task(
@@ -999,22 +838,111 @@ class SkyDiveRuntime:
 
     @staticmethod
     def _visual_diff_ratio(prev_jpg: bytes | None, curr_jpg: bytes) -> float:
-        """True changed-tile fraction (0.0..1.0) masking macOS menu bar & bottom Floating Bar."""
-        if prev_jpg is None:
-            return 1.0
-        if prev_jpg == curr_jpg:
-            return 0.0
-        try:
-            import numpy as np
-            with Image.open(io.BytesIO(prev_jpg)) as im_a, Image.open(io.BytesIO(curr_jpg)) as im_b:
-                a = np.asarray(im_a.convert("L").resize((64, 36), Image.Resampling.BILINEAR), dtype=np.int16)
-                b = np.asarray(im_b.convert("L").resize((64, 36), Image.Resampling.BILINEAR), dtype=np.int16)
-            diff = np.abs(a - b)
-            diff[0, :] = 0  # mask menu-bar clock / network meter
-            diff[int(36 * 0.76):, int(64 * 0.22):int(64 * 0.78)] = 0  # mask floating bar
-            return float(np.count_nonzero(diff >= 15)) / float(35 * 64)
-        except Exception:
-            return 1.0
+        return visual_diff_ratio(prev_jpg, curr_jpg)
+
+    async def _run_reflect_tool_loop(
+        self,
+        *,
+        goal: str,
+        step: int,
+        report: ReflectionReport,
+    ) -> ReflectionReport:
+        """Execute slow-model `recall_history` and `run_bash` tool rounds (strictly append-only)."""
+        decision = report.decision
+        tool_rounds = 0
+        max_tool_rounds = max(1, int(self.cfg.agent.slow_max_tool_rounds))
+        while decision.should_continue and tool_rounds < max_tool_rounds:
+            recall_req = parse_recall_directive(decision.next_action_plan)
+            bash_cmd = (
+                parse_bash_directive(decision.next_action_plan)
+                if (recall_req is None and self.cfg.agent.allow_slow_bash)
+                else None
+            )
+            if recall_req is None and bash_cmd is None:
+                break
+            tool_rounds += 1
+            if recall_req is not None:
+                await self._emit("history.recalling", step=step, request=decision.next_action_plan[:80])
+                recalled = self.history.recall_window(
+                    recall_req["start"],
+                    recall_req["end"],
+                    last_seconds=recall_req["last_seconds"],
+                    keyword=recall_req["keyword"],
+                    range_kind=recall_req.get("range_kind"),
+                    range_start=recall_req.get("range_start"),
+                    range_end=recall_req.get("range_end"),
+                )
+                self.history.log_recall(recalled)
+                await self._emit(
+                    "history.recalled",
+                    step=step,
+                    range=recalled.range_desc or f"{recalled.start_ts_str}..{recalled.end_ts_str}",
+                    keyword=recalled.keyword,
+                    matched_lines=recalled.total_matched_lines,
+                    attached_frames=len(recalled.frames),
+                )
+                report = await self.reflector.evaluate_with_recall(
+                    goal=goal,
+                    step=step,
+                    memory=self.memory,
+                    recalled=recalled,
+                    history_path=str(self.history.history_path),
+                    recall_index=tool_rounds,
+                )
+            else:
+                assert bash_cmd is not None
+                await self._emit("bash.started", step=step, command=bash_cmd)
+                bash_res = await run_safe_bash(
+                    bash_cmd,
+                    cwd=self.history.session_dir,
+                    timeout_s=self.cfg.agent.slow_bash_timeout_s,
+                )
+                self.history.log_bash(
+                    bash_res.command,
+                    exit_code=bash_res.exit_code,
+                    elapsed_ms=bash_res.elapsed_ms,
+                    stdout=bash_res.stdout,
+                    stderr=bash_res.stderr,
+                    blocked=bash_res.blocked,
+                )
+                await self._emit(
+                    "bash.result",
+                    step=step,
+                    command=bash_res.command,
+                    exit_code=bash_res.exit_code,
+                    blocked=bash_res.blocked,
+                    timed_out=bash_res.timed_out,
+                    elapsed_ms=round(bash_res.elapsed_ms, 1),
+                )
+                report = await self.reflector.evaluate_with_bash(
+                    goal=goal,
+                    step=step,
+                    memory=self.memory,
+                    bash_result=bash_res,
+                    tool_index=tool_rounds,
+                )
+            if report.evicted_before_call:
+                st = self.memory.stats()
+                self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
+            decision = report.decision
+            self._last_reflection = decision
+            ref_r_tok = extract_reasoning_tokens(report.usage)
+            ref_r_disp = ref_r_tok if ref_r_tok is not None else (0 if report.usage else "-")
+            print(
+                f"[REFLECT] step={step} round={tool_rounds} elapsed={report.elapsed_ms:.0f}ms "
+                f"reasoning_tokens={ref_r_disp} completed={decision.task_completed} "
+                f"continue={decision.should_continue} plan={decision.next_action_plan[:80]!r}",
+                flush=True,
+            )
+            self.history.log_reflection(
+                step,
+                decision,
+                elapsed_ms=report.elapsed_ms,
+                reasoning_preview=report.reasoning_content,
+                reasoning_tokens=ref_r_tok,
+                usage=report.usage,
+            )
+        return report
 
     # ------------------------------------------------------------ core loop
     async def _run_goal(
@@ -1047,7 +975,8 @@ class SkyDiveRuntime:
             self._user_request_count += 1
             await self._emit("task.started", goal=goal, source=source)
 
-        # Capture/prepare initial screenshot for this turn
+        # Capture/prepare initial screenshot (in parallel with OS UIA/AX tree when applicable)
+        prefetched_ui_snap: UIElementsSnapshot | None = None
         if instant_clear:
             initial_frame = None
         elif proactive_watch and watch_frame is not None:
@@ -1081,13 +1010,19 @@ class SkyDiveRuntime:
                 and (time.time() - self._latest_frame.ts) < 2.0
                 and self._frame_provider is not None
             ):
-                cand = await asyncio.to_thread(self._frame_provider, self._frame_seq + 1)
+                cand, prefetched_ui_snap = await asyncio.gather(
+                    asyncio.to_thread(self._frame_provider, self._frame_seq + 1),
+                    self._capture_ui_tree_snapshot(),
+                )
                 if cand is not None and self._visual_diff_ratio(self._latest_frame.jpeg_bytes, cand.jpeg_bytes) < 0.015:
                     initial_frame = self._latest_frame
                 else:
                     initial_frame = await asyncio.to_thread(self._capture_if_enabled, "initial")
             else:
-                initial_frame = await asyncio.to_thread(self._capture_if_enabled, "initial")
+                initial_frame, prefetched_ui_snap = await asyncio.gather(
+                    asyncio.to_thread(self._capture_if_enabled, "initial"),
+                    self._capture_ui_tree_snapshot(),
+                )
         else:
             initial_frame = self._latest_frame
 
@@ -1110,13 +1045,6 @@ class SkyDiveRuntime:
         final_status = "max_steps"
         acted_any = (not proactive_watch) and (not early_partial)
 
-        def _detect_cycle(sigs: list[str]) -> int:
-            """Return cycle length (1, 2, or 3) if recent actions are repeating/oscillating, else 0."""
-            for k in (1, 2, 3):
-                if len(sigs) >= 2 * k and sigs[-k:] == sigs[-2 * k : -k]:
-                    return k
-            return 0
-
         try:
             while step < self.cfg.agent.max_steps_per_task:
                 if self._cancel_event.is_set():
@@ -1138,84 +1066,27 @@ class SkyDiveRuntime:
                 attach_extra_frames: list[ScreenFrame] = []
                 had_live_motion = False
                 pin_turn = False
-
-                def _res_note(fr: ScreenFrame | None) -> str:
-                    if fr is None:
-                        return ""
-                    if (self.cfg.agent.coord_space or "1000").strip().lower() == "pixel":
-                        return f"Screenshot resolution: {fr.width}x{fr.height} pixels (X in 0..{fr.width}, Y in 0..{fr.height}).\n"
-                    return (
-                        f"Screenshot resolution: {fr.width}x{fr.height}. "
-                        "Coordinates: normalized 0..1000 (0,0 = top-left; 1000,1000 = bottom-right).\n"
-                    )
+                motion_note = ""
+                think_update_note = ""
+                stream_notes = ""
 
                 if step == 1 and instant_clear:
-                    fast_user_text = f"[MODE: FAST_ACTION]\nUser request ({source}): {goal}"
+                    prompt_mode = "instant_clear"
                 elif step == 1 and early_partial:
                     attach_frame = initial_frame
-                    pin_turn = False
-                    fast_user_text = (
-                        f"[MODE: FAST_ACTION]\n"
-                        f"Timestamp: {format_ts()}\n"
-                        f"Trigger: partial_speech (live streaming audio + screen — user is still speaking)\n"
-                        f"Partial utterance so far: {goal}\n"
-                        f"{_res_note(attach_frame)}"
-                        "Evaluate the live partial speech together with the current screen and ongoing conversation. "
-                        "If an immediate response is warranted right now, emit ONE safe action (`say \"...\"` for a timely reply, "
-                        "or a reversible prep action like `open_app`, `open_url`, `scroll`, `click`). "
-                        "Emit `noop` if still incomplete, nothing needs action yet, or the intent is destructive/irreversible."
-                    )
+                    prompt_mode = "early_partial"
                 elif step == 1 and proactive_watch:
                     attach_frame = initial_frame
-                    pin_turn = False
-                    active_watch_block = (
-                        "Active pending watches/tasks (keep monitoring these; do NOT repeat already-resolved alerts):\n"
-                        + "\n".join(f"- {item}" for item in self._active_watch_items)
-                        + "\n"
-                        if self._active_watch_items
-                        else ""
-                    )
-                    fast_user_text = (
-                        f"[MODE: FAST_ACTION]\n"
-                        f"Timestamp: {format_ts()}\n"
-                        f"Trigger: proactive_screen_change (changed_area={change_ratio * 100:.1f}%)\n"
-                        f"{_res_note(attach_frame)}"
-                        f"{active_watch_block}"
-                        "The screen visually changed while you are observing live. Compare this new screenshot against the previous screenshot(s) in the conversation.\n"
-                        "If the user asked you to monitor, watch, or report/narrate screen changes (or if an active interaction/condition calls for a response), immediately report what changed via `say \"...\"` (plus `done`) or take ONE action; output `noop` ONLY when no watch/narration is active and no proactive assistance is needed."
-                    )
+                    prompt_mode = "proactive_watch"
                 elif step == 1 and not self._initial_frame_recorded:
                     attach_frame = initial_frame
                     pin_turn = True
                     self._initial_frame_recorded = True
-                    frame_info = (
-                        f"Initial screenshot seq={attach_frame.seq} captured at {attach_frame.ts_str} "
-                        f"(archived in {self.history.history_path})."
-                        if attach_frame is not None
-                        else f"History archived in {self.history.history_path}."
-                    )
-                    fast_user_text = (
-                        f"[MODE: FAST_ACTION]\n"
-                        f"Timestamp: {format_ts()}\n"
-                        f"User request ({source}): {goal}\n"
-                        f"{frame_info}\n"
-                        f"{_res_note(attach_frame)}"
-                        f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
-                        + _FAST_OUTPUT
-                    )
+                    prompt_mode = "initial_turn"
                 elif step == 1:
                     attach_frame = initial_frame
-                    fast_user_text = (
-                        f"[MODE: FAST_ACTION]\n"
-                        f"Timestamp: {format_ts()}\n"
-                        f"New user request ({source}): {goal}\n"
-                        f"{_res_note(attach_frame)}"
-                        f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
-                        + _FAST_OUTPUT
-                    )
+                    prompt_mode = "new_request"
                 elif not from_reflect:
-                    # Fast closed-loop continuation: feed the freshly captured post-action screenshot
-                    # AND any chronological motion frames + live audio updates that arrived AFTER it!
                     live_frames = self._drain_live_frames(
                         label=f"live_step_{step}",
                         min_ts=pending_fast_frame.ts if pending_fast_frame is not None else None,
@@ -1225,7 +1096,6 @@ class SkyDiveRuntime:
                         live_frames.append(pending_fast_frame)
                         live_frames.sort(key=lambda fr: (fr.ts, fr.seq))
                     pending_fast_frame = None
-                    motion_note = ""
                     if len(live_frames) >= 2:
                         had_live_motion = True
                         attach_frame, attach_extra_frames = self._sample_motion_frames(live_frames, max_frames=5)
@@ -1237,38 +1107,16 @@ class SkyDiveRuntime:
                         )
                     elif len(live_frames) == 1:
                         attach_frame = live_frames[0]
-                    else:
-                        attach_frame = None
-                    stream_notes = ""
                     if self._live_stream_notes:
                         stream_notes = "Live stream updates:\n- " + "\n- ".join(self._live_stream_notes) + "\n"
                         self._live_stream_notes.clear()
                     self._live_speech_event.clear()
-                    plan_line = f"Active plan from planner: {active_plan}\n" if active_plan else ""
-                    res_frame = attach_extra_frames[-1] if attach_extra_frames else attach_frame
-                    fast_user_text = (
-                        f"[MODE: FAST_ACTION]\n"
-                        f"Timestamp: {format_ts()}\n"
-                        f"Goal: {goal}\n"
-                        f"{_res_note(res_frame)}"
-                        f"Step: {step}/{self.cfg.agent.max_steps_per_task} (fast {burst_steps}/{self.cfg.agent.fast_burst_max_steps})\n"
-                        f"Previous action: {pending_fast_summary}\n"
-                        f"{motion_note}"
-                        f"{post_action_stale_note}{stream_notes}"
-                        f"{plan_line}"
-                        "Inspect the latest screenshot and stream updates. If complete, emit `done \"brief summary\"`. "
-                        + _FAST_OUTPUT
-                    )
-                    pending_fast_summary = ""
+                    prompt_mode = "fast_closed_loop"
                 else:
-                    # Previous reflect turn already appended the pre-think screenshot & JSON plan.
-                    # If the screen kept changing in real time while planning, attach up to 3 chronological
-                    # post-think frames ending with the freshest live frame!
                     from_reflect = False
                     for fresh in self._drain_live_frames(label=f"after_think_{step}"):
                         if not post_think_frames or fresh.seq != post_think_frames[-1].seq:
                             post_think_frames.append(fresh)
-                    think_update_note = ""
                     if post_think_frames:
                         had_live_motion = len(post_think_frames) >= 2
                         attach_frame, attach_extra_frames = self._sample_motion_frames(post_think_frames, max_frames=5)
@@ -1282,29 +1130,37 @@ class SkyDiveRuntime:
                             "Verify the latest live screenshot below before acting (re-ground coordinates or adapt if the scene moved).\n"
                         )
                         post_think_frames = []
-                    stream_notes = ""
                     if self._live_stream_notes:
                         stream_notes = "Live stream updates during planning:\n- " + "\n- ".join(self._live_stream_notes) + "\n"
                         self._live_stream_notes.clear()
                     self._live_speech_event.clear()
-                    recall_block = (
-                        f"\nRecalled excerpts from {self.history.history_path}:\n{recalled_history}\n"
-                        if recalled_history
-                        else "\n"
-                    )
-                    res_frame = attach_extra_frames[-1] if attach_extra_frames else attach_frame
-                    fast_user_text = (
-                        f"[MODE: FAST_ACTION]\n"
-                        f"Timestamp: {format_ts()}\n"
-                        f"Goal: {goal}\n"
-                        f"{_res_note(res_frame)}"
-                        f"Step: {step}/{self.cfg.agent.max_steps_per_task}\n"
-                        f"{think_update_note}"
-                        f"{post_action_stale_note}{stream_notes}"
-                        f"Execute the planner's next_action_plan: {active_plan}"
-                        f"{recall_block}"
-                        + _FAST_OUTPUT
-                    )
+                    prompt_mode = "post_reflect"
+
+                res_frame = attach_extra_frames[-1] if attach_extra_frames else attach_frame
+                fast_user_text = build_fast_action_user_text(
+                    mode=prompt_mode,
+                    goal=goal,
+                    source=source,
+                    step=step,
+                    max_steps=self.cfg.agent.max_steps_per_task,
+                    burst_steps=burst_steps,
+                    fast_burst_max_steps=self.cfg.agent.fast_burst_max_steps,
+                    coord_space=self.cfg.agent.coord_space,
+                    res_frame=res_frame,
+                    history_path=str(self.history.history_path),
+                    change_ratio=change_ratio,
+                    active_watch_items=self._active_watch_items,
+                    pending_fast_summary=pending_fast_summary,
+                    motion_note=motion_note,
+                    think_update_note=think_update_note,
+                    post_action_stale_note=post_action_stale_note,
+                    stream_notes=stream_notes,
+                    active_plan=active_plan,
+                    recalled_history=recalled_history,
+                )
+                if prompt_mode == "fast_closed_loop":
+                    pending_fast_summary = ""
+                elif prompt_mode == "post_reflect":
                     recalled_history = ""
 
                 latest_attached = attach_extra_frames[-1] if attach_extra_frames else attach_frame
@@ -1312,7 +1168,7 @@ class SkyDiveRuntime:
                     self._last_visual_seq_seen = latest_attached.seq
                     if (
                         self.cfg.agent.annotate_coord_ruler
-                        and (self.cfg.agent.coord_space or "1000").strip().lower() != "pixel"
+                        and (self.cfg.agent.coord_space or "pixel").strip().lower() != "pixel"
                         and latest_attached.seq not in ruler_annotated_seqs
                     ):
                         ruled = self._annotate_coord_ruler(
@@ -1328,9 +1184,15 @@ class SkyDiveRuntime:
                                 attach_frame = ruled
                             latest_attached = ruled
                     if not (step == 1 and (proactive_watch or early_partial or instant_clear)):
-                        ui_note = await self._capture_ui_tree_note(latest_attached)
+                        ui_note, ui_refs = await self._capture_ui_tree_note_and_refs(
+                            latest_attached, prefetched=prefetched_ui_snap
+                        )
+                        prefetched_ui_snap = None
+                        self._active_ui_refs = ui_refs
                         if ui_note:
                             fast_user_text = f"{fast_user_text}\n{ui_note.rstrip()}"
+                else:
+                    prefetched_ui_snap = None
                 post_action_stale_note = ""
                 ephemeral_probe = step == 1 and (proactive_watch or early_partial)
 
@@ -1398,6 +1260,19 @@ class SkyDiveRuntime:
                             )
                             step_results.append(res)
                             continue
+                        resolved_cmd, ref_err = self._resolve_element_refs(cmd)
+                        if ref_err is not None or resolved_cmd is None:
+                            await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
+                            res = ActionResult(
+                                command=cmd,
+                                ok=False,
+                                error=ref_err or "STALE_REF",
+                                elapsed_ms=0.0,
+                            )
+                            step_results.append(res)
+                            await self._emit("action.result", step=step, **res.to_dict())
+                            continue
+                        cmd = resolved_cmd
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
                         if cmd.verb == "wait":
                             # Event-driven interruptible wait:
@@ -1560,15 +1435,22 @@ class SkyDiveRuntime:
 
                 post_frame: ScreenFrame | None = None
                 post_frame_fresh = True
+                post_ui_snap: UIElementsSnapshot | None = None
                 capture_ms_actual = 0.0
                 if had_gui_action and not (is_pure_wait and self._live_stream_frames):
                     t_cap0 = time.perf_counter()
                     if is_pure_wait:
-                        post_frame = self._capture_if_enabled(f"after_step_{step}")
+                        post_frame, post_ui_snap = await asyncio.gather(
+                            asyncio.to_thread(self._capture_if_enabled, f"after_step_{step}"),
+                            self._capture_ui_tree_snapshot(),
+                        )
                     else:
-                        post_frame, post_frame_fresh = await self._capture_post_action_frame(
-                            f"after_step_{step}",
-                            fresh_after=time.time(),
+                        (post_frame, post_frame_fresh), post_ui_snap = await asyncio.gather(
+                            self._capture_post_action_frame(
+                                f"after_step_{step}",
+                                fresh_after=time.time(),
+                            ),
+                            self._capture_ui_tree_snapshot(),
                         )
                     capture_ms_actual = (time.perf_counter() - t_cap0) * 1000.0
                 if had_gui_action and not is_pure_wait and not post_frame_fresh:
@@ -1580,7 +1462,7 @@ class SkyDiveRuntime:
                 marker_pt: tuple[int, int] | None = None
                 want_ruler = (
                     self.cfg.agent.annotate_coord_ruler
-                    and (self.cfg.agent.coord_space or "1000").strip().lower() != "pixel"
+                    and (self.cfg.agent.coord_space or "pixel").strip().lower() != "pixel"
                 )
                 if (
                     post_frame is not None
@@ -1612,40 +1494,19 @@ class SkyDiveRuntime:
                 burst_action_results.extend(step_results)
 
                 decode_ms_val = getattr(self.llm, "last_decode_ms", None)
-                exec_ms_val = sum(float(r.elapsed_ms or 0.0) for r in step_results)
-                prompt_tok = int(fast_usage.get("prompt_tokens") or 0)
-                cached_tok = int(
-                    fast_usage.get("prompt_cache_hit_tokens")
-                    or (fast_usage.get("prompt_tokens_details") or {}).get("cached_tokens")
-                    or 0
+                step_latency = build_step_latency_record(
+                    step=step,
+                    ttft_ms=ttft_ms,
+                    decode_ms=decode_ms_val,
+                    step_results=step_results,
+                    settle_ms=settle_ms_actual,
+                    capture_ms=capture_ms_actual,
+                    total_step_ms=(time.perf_counter() - step_t0) * 1000.0,
+                    fast_usage=fast_usage,
                 )
-                reasoning_tok_raw = extract_reasoning_tokens(fast_usage)
-                reasoning_tok = reasoning_tok_raw if reasoning_tok_raw is not None else (0 if fast_usage else None)
-                step_latency: dict[str, Any] = {
-                    "step": step,
-                    "ttft_ms": round(ttft_ms, 1) if ttft_ms is not None else None,
-                    "decode_ms": round(float(decode_ms_val), 1) if decode_ms_val is not None else None,
-                    "exec_ms": round(exec_ms_val, 1),
-                    "settle_ms": round(settle_ms_actual, 1),
-                    "capture_ms": round(capture_ms_actual, 1),
-                    "total_step_ms": round((time.perf_counter() - step_t0) * 1000.0, 1),
-                    "prompt_tokens": prompt_tok or None,
-                    "cached_tokens": cached_tok or None,
-                    "reasoning_tokens": reasoning_tok,
-                }
                 self._last_step_latency = step_latency
                 if not proactive_watch and not early_partial:
-                    cache_part = f" cache={cached_tok}/{prompt_tok}" if prompt_tok else ""
-                    reason_part = f" reasoning_tokens={reasoning_tok}" if reasoning_tok is not None else ""
-                    ttft_str = f"{step_latency['ttft_ms']:.0f}ms" if step_latency["ttft_ms"] is not None else "-"
-                    dec_str = f"{step_latency['decode_ms']:.0f}ms" if step_latency["decode_ms"] is not None else "-"
-                    print(
-                        f"[LATENCY] step={step} ttft={ttft_str} decode={dec_str} "
-                        f"exec={step_latency['exec_ms']:.0f}ms settle={step_latency['settle_ms']:.0f}ms "
-                        f"cap={step_latency['capture_ms']:.0f}ms total={step_latency['total_step_ms']:.0f}ms"
-                        f"{cache_part}{reason_part} raw={raw_action_text.splitlines()[0][:64]!r}",
-                        flush=True,
-                    )
+                    print(format_step_latency_log(step_latency, raw_action_text), flush=True)
 
                 step_signature = "|".join(r.command.raw.strip().lower() for r in step_results)
                 if is_pure_wait:
@@ -1664,7 +1525,7 @@ class SkyDiveRuntime:
                         recent_signatures.append(step_signature)
                         if len(recent_signatures) > 8:
                             recent_signatures = recent_signatures[-8:]
-                    cycle_len = _detect_cycle(recent_signatures) if had_gui_action else 0
+                    cycle_len = detect_action_cycle(recent_signatures) if had_gui_action else 0
                     repeated_same_action = cycle_len > 0
 
                 fast_emitted_done = any(r.command.verb == "done" for r in step_results)
@@ -1681,6 +1542,7 @@ class SkyDiveRuntime:
                 if not fast_stopped:
                     # Keep running in the ultra-fast no-CoT closed loop until Fast finishes, loops, or hits burst cap!
                     pending_fast_frame = post_frame
+                    prefetched_ui_snap = post_ui_snap
                     summary = "; ".join(
                         f"{r.command.raw} -> {'OK' if r.ok else f'ERR({r.error})'}" for r in step_results
                     )
@@ -1799,23 +1661,12 @@ class SkyDiveRuntime:
                 #     Records changed live frames in background while thinking
                 #     so real-time dynamic apps/games have ZERO visual blind spots.
                 # ============================================================
-                if cycle_len > 0:
-                    loop_note = (
-                        f"Fast executor entered a {cycle_len}-step repeating loop ({' -> '.join(recent_signatures[-cycle_len:])}). "
-                        "Abandon this failing sequence and choose a completely different strategy toward the main goal."
-                    )
-                elif consecutive_waits >= 6:
-                    loop_note = (
-                        f"Fast executor waited {consecutive_waits} consecutive steps without acting. "
-                        "Check the latest screen state and decide whether to act now or conclude."
-                    )
-                elif fast_gave_up_noop:
-                    loop_note = (
-                        "Fast executor emitted `noop` without answering or acting on the user's direct request. "
-                        "Do not leave a user request unanswered: set task_completed=false, should_continue=true, and instruct the fast executor to reply via `say \"...\"` + `done` or perform the requested action."
-                    )
-                else:
-                    loop_note = ""
+                loop_note = build_reflect_loop_note(
+                    cycle_len=cycle_len,
+                    recent_signatures=recent_signatures,
+                    consecutive_waits=consecutive_waits,
+                    fast_gave_up_noop=fast_gave_up_noop,
+                )
 
                 if post_frame is None and self._live_stream_frames:
                     drained_pre_reflect = self._drain_live_frames(label=f"pre_reflect_{step}")
@@ -1863,7 +1714,12 @@ class SkyDiveRuntime:
                 think_recorder = asyncio.create_task(_record_frames_during_think())
                 try:
                     await self._emit("reflection.started", step=step)
-                    reflect_ui_note = await self._capture_ui_tree_note(post_frame)
+                    reflect_ui_note, reflect_ui_refs = await self._capture_ui_tree_note_and_refs(
+                        post_frame, prefetched=post_ui_snap
+                    )
+                    post_ui_snap = None
+                    if post_frame is not None:
+                        self._active_ui_refs = reflect_ui_refs
                     report = await self.reflector.evaluate(
                         goal=goal,
                         step=step,
@@ -1906,101 +1762,8 @@ class SkyDiveRuntime:
                         usage=report.usage,
                     )
 
-                    # Slow-model tool loop: supports BOTH interval history recall (actions + screenshots)
-                    # AND controlled local bash execution (`run_bash ...`), strictly Append-Only for 100% KV hit.
-                    tool_rounds = 0
-                    max_tool_rounds = max(1, int(self.cfg.agent.slow_max_tool_rounds))
-                    while decision.should_continue and tool_rounds < max_tool_rounds:
-                        recall_req = parse_recall_directive(decision.next_action_plan)
-                        bash_cmd = (
-                            parse_bash_directive(decision.next_action_plan)
-                            if (recall_req is None and self.cfg.agent.allow_slow_bash)
-                            else None
-                        )
-                        if recall_req is None and bash_cmd is None:
-                            break
-                        tool_rounds += 1
-                        if recall_req is not None:
-                            await self._emit("history.recalling", step=step, request=decision.next_action_plan[:80])
-                            recalled = self.history.recall_window(
-                                recall_req["start"],
-                                recall_req["end"],
-                                last_seconds=recall_req["last_seconds"],
-                                keyword=recall_req["keyword"],
-                                range_kind=recall_req.get("range_kind"),
-                                range_start=recall_req.get("range_start"),
-                                range_end=recall_req.get("range_end"),
-                            )
-                            self.history.log_recall(recalled)
-                            await self._emit(
-                                "history.recalled",
-                                step=step,
-                                range=recalled.range_desc or f"{recalled.start_ts_str}..{recalled.end_ts_str}",
-                                keyword=recalled.keyword,
-                                matched_lines=recalled.total_matched_lines,
-                                attached_frames=len(recalled.frames),
-                            )
-                            report = await self.reflector.evaluate_with_recall(
-                                goal=goal,
-                                step=step,
-                                memory=self.memory,
-                                recalled=recalled,
-                                history_path=str(self.history.history_path),
-                                recall_index=tool_rounds,
-                            )
-                        else:
-                            assert bash_cmd is not None
-                            await self._emit("bash.started", step=step, command=bash_cmd)
-                            bash_res = await run_safe_bash(
-                                bash_cmd,
-                                cwd=self.history.session_dir,
-                                timeout_s=self.cfg.agent.slow_bash_timeout_s,
-                            )
-                            self.history.log_bash(
-                                bash_res.command,
-                                exit_code=bash_res.exit_code,
-                                elapsed_ms=bash_res.elapsed_ms,
-                                stdout=bash_res.stdout,
-                                stderr=bash_res.stderr,
-                                blocked=bash_res.blocked,
-                            )
-                            await self._emit(
-                                "bash.result",
-                                step=step,
-                                command=bash_res.command,
-                                exit_code=bash_res.exit_code,
-                                blocked=bash_res.blocked,
-                                timed_out=bash_res.timed_out,
-                                elapsed_ms=round(bash_res.elapsed_ms, 1),
-                            )
-                            report = await self.reflector.evaluate_with_bash(
-                                goal=goal,
-                                step=step,
-                                memory=self.memory,
-                                bash_result=bash_res,
-                                tool_index=tool_rounds,
-                            )
-                        if report.evicted_before_call:
-                            st = self.memory.stats()
-                            self.history.log_eviction(st["evicted_turns"], st["kept_turns"], st["estimated_tokens"])
-                        decision = report.decision
-                        self._last_reflection = decision
-                        ref_r_tok = extract_reasoning_tokens(report.usage)
-                        ref_r_disp = ref_r_tok if ref_r_tok is not None else (0 if report.usage else "-")
-                        print(
-                            f"[REFLECT] step={step} round={tool_rounds} elapsed={report.elapsed_ms:.0f}ms "
-                            f"reasoning_tokens={ref_r_disp} completed={decision.task_completed} "
-                            f"continue={decision.should_continue} plan={decision.next_action_plan[:80]!r}",
-                            flush=True,
-                        )
-                        self.history.log_reflection(
-                            step,
-                            decision,
-                            elapsed_ms=report.elapsed_ms,
-                            reasoning_preview=report.reasoning_content,
-                            reasoning_tokens=ref_r_tok,
-                            usage=report.usage,
-                        )
+                    report = await self._run_reflect_tool_loop(goal=goal, step=step, report=report)
+                    decision = report.decision
                 finally:
                     think_stop.set()
                     think_recorder.cancel()
@@ -2130,6 +1893,7 @@ class SkyDiveRuntime:
                 self.last_action_finished_at = time.monotonic()
             self._state = "idle"
             self._current_goal = None
+            self._active_ui_refs.clear()
             queued = self._pending_partial_text
             if early_partial and queued and not self._cancel_event.is_set():
                 self._pending_partial_text = None

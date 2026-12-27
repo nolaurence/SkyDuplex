@@ -13,6 +13,13 @@ _STRING_VERBS = {"say", "reply", "answer", "popup", "speak", "type", "open_app",
 _PREFIX_RE = re.compile(r"^(?:[-*•>]+\s*|\d+[.)]\s+|`+)")
 _DSML_INVOKE_RE = re.compile(r'^<[｜|]DSML[｜|]\s*invoke\s+name=["\']([A-Za-z_]+)["\']\s*>?\s*')
 _DSML_CLOSE_RE = re.compile(r"</?[｜|]DSML[｜|][^>]*>")
+_REF_TOKEN_RE = re.compile(r"^[\[\(]?@?(?:s[0-9a-zA-Z]+:)?(e\d+)[\]\)]?$", re.IGNORECASE)
+
+
+def _parse_ref(tok: str) -> str | None:
+    """Parse an element reference token (`@e12`, `e12`, `[e12]`, `@s3:e12`) into canonical `e12`."""
+    m = _REF_TOKEN_RE.fullmatch(tok.strip().rstrip(",;"))
+    return m.group(1).lower() if m else None
 
 
 _OVERLAY_ALIASES = {
@@ -268,20 +275,39 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
         return None
     verb, rest = tokens[0].lower(), tokens[1:]
     try:
-        if verb in ("move", "click", "double_click", "right_click") and len(rest) >= 2:
-            x, y = _parse_xy(rest[0], rest[1])
-            args = {"x": x, "y": y}
-            if verb == "click" and len(rest) >= 3:
-                args["button"] = rest[2].lower()
-            return ActionCommand(verb=verb, args=args, raw=line)
-        if verb == "drag" and len(rest) >= 4:
-            x1, y1 = _parse_xy(rest[0], rest[1])
-            x2, y2 = _parse_xy(rest[2], rest[3])
-            return ActionCommand(
-                verb="drag",
-                args={"x1": x1, "y1": y1, "x2": x2, "y2": y2},
-                raw=line,
-            )
+        if verb in ("move", "click", "double_click", "right_click") and len(rest) >= 1:
+            ref = _parse_ref(rest[0])
+            if ref is not None:
+                args: dict = {"ref": ref}
+                if verb == "click" and len(rest) >= 2 and rest[1].lower() in ("left", "right", "middle"):
+                    args["button"] = rest[1].lower()
+                return ActionCommand(verb=verb, args=args, raw=line)
+            if len(rest) >= 2:
+                x, y = _parse_xy(rest[0], rest[1])
+                args = {"x": x, "y": y}
+                if verb == "click" and len(rest) >= 3:
+                    args["button"] = rest[2].lower()
+                return ActionCommand(verb=verb, args=args, raw=line)
+        if verb == "drag" and len(rest) >= 2:
+            ref1 = _parse_ref(rest[0])
+            if ref1 is not None:
+                ref2 = _parse_ref(rest[1])
+                if ref2 is not None:
+                    return ActionCommand(verb="drag", args={"ref": ref1, "ref2": ref2}, raw=line)
+                if len(rest) >= 3:
+                    x2, y2 = _parse_xy(rest[1], rest[2])
+                    return ActionCommand(verb="drag", args={"ref": ref1, "x2": x2, "y2": y2}, raw=line)
+            elif len(rest) >= 3 and (ref2 := _parse_ref(rest[2])) is not None:
+                x1, y1 = _parse_xy(rest[0], rest[1])
+                return ActionCommand(verb="drag", args={"x1": x1, "y1": y1, "ref2": ref2}, raw=line)
+            elif len(rest) >= 4:
+                x1, y1 = _parse_xy(rest[0], rest[1])
+                x2, y2 = _parse_xy(rest[2], rest[3])
+                return ActionCommand(
+                    verb="drag",
+                    args={"x1": x1, "y1": y1, "x2": x2, "y2": y2},
+                    raw=line,
+                )
         if verb in ("stroke", "polyline", "path", "draw_path") and len(rest) >= 2:
             # Support `stroke x1 y1 x2 y2 ...` AND `stroke (x1,y1) (x2,y2) ...`
             nums: list[str] = []
@@ -317,21 +343,37 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
                     args={"cx": cx, "cy": cy, "rx": rx, "ry": ry, "angle": angle, "segments": segs},
                     raw=line,
                 )
-        if verb in ("mouse_down", "mouse_up") and len(rest) >= 2:
-            x, y = _parse_xy(rest[0], rest[1])
-            return ActionCommand(verb=verb, args={"x": x, "y": y}, raw=line)
-        if verb == "scroll" and len(rest) >= 4:
-            x, y = _parse_xy(rest[0], rest[1])
-            return ActionCommand(
-                verb="scroll",
-                args={
-                    "x": x,
-                    "y": y,
-                    "dx": int(round(float(rest[2].strip("(),[]")))),
-                    "dy": int(round(float(rest[3].strip("(),[]")))),
-                },
-                raw=line,
-            )
+        if verb in ("mouse_down", "mouse_up") and len(rest) >= 1:
+            ref = _parse_ref(rest[0])
+            if ref is not None:
+                return ActionCommand(verb=verb, args={"ref": ref}, raw=line)
+            if len(rest) >= 2:
+                x, y = _parse_xy(rest[0], rest[1])
+                return ActionCommand(verb=verb, args={"x": x, "y": y}, raw=line)
+        if verb == "scroll" and len(rest) >= 3:
+            ref = _parse_ref(rest[0])
+            if ref is not None:
+                return ActionCommand(
+                    verb="scroll",
+                    args={
+                        "ref": ref,
+                        "dx": int(round(float(rest[1].strip("(),[]")))),
+                        "dy": int(round(float(rest[2].strip("(),[]")))),
+                    },
+                    raw=line,
+                )
+            if len(rest) >= 4:
+                x, y = _parse_xy(rest[0], rest[1])
+                return ActionCommand(
+                    verb="scroll",
+                    args={
+                        "x": x,
+                        "y": y,
+                        "dx": int(round(float(rest[2].strip("(),[]")))),
+                        "dy": int(round(float(rest[3].strip("(),[]")))),
+                    },
+                    raw=line,
+                )
         if verb in ("press", "hotkey") and len(rest) >= 1:
             keys = [k.strip().lower() for k in rest[0].split("+") if k.strip()]
             return ActionCommand(verb=verb, args={"keys": keys}, raw=line)
@@ -351,7 +393,7 @@ _DSML_BLOCK_INVOKE_RE = re.compile(
     re.DOTALL,
 )
 _DSML_PARAM_RE = re.compile(
-    r'<[｜|]DSML[｜|]\s*parameter\s+name=["\']([A-Za-z_]+)["\'][^>]*>(.*?)</[｜|]DSML[｜|]\s*parameter\s*>',
+    r'<[｜|]DSML[｜|]\s*parameter\s+name=["\']([A-Za-z0-9_]+)["\'][^>]*>(.*?)</[｜|]DSML[｜|]\s*parameter\s*>',
     re.DOTALL,
 )
 
@@ -359,12 +401,33 @@ _DSML_PARAM_RE = re.compile(
 def _dsml_block_to_line(verb: str, inner: str) -> str | None:
     params = {k.strip().lower(): v.strip() for k, v in _DSML_PARAM_RE.findall(inner)}
     v = verb.strip().lower()
-    if v in ("click", "double_click", "right_click", "move") and "x" in params and "y" in params:
-        return f"{v} {params['x']} {params['y']}"
-    if v == "drag" and all(k in params for k in ("x1", "y1", "x2", "y2")):
-        return f"drag {params['x1']} {params['y1']} {params['x2']} {params['y2']}"
-    if v == "scroll" and "x" in params and "y" in params:
-        return f"scroll {params['x']} {params['y']} {params.get('dx', '0')} {params.get('dy', '0')}"
+    if v in ("click", "double_click", "right_click", "move", "mouse_down", "mouse_up"):
+        if "ref" in params and (ref := _parse_ref(params["ref"])) is not None:
+            btn = params.get("button", "").strip().lower()
+            if v == "click" and btn in ("left", "right", "middle"):
+                return f"{v} @{ref} {btn}"
+            return f"{v} @{ref}"
+        if "x" in params and "y" in params:
+            btn = params.get("button", "").strip().lower()
+            if v == "click" and btn in ("left", "right", "middle"):
+                return f"{v} {params['x']} {params['y']} {btn}"
+            return f"{v} {params['x']} {params['y']}"
+    if v == "drag":
+        r1 = _parse_ref(params["ref"]) if "ref" in params else (_parse_ref(params["ref1"]) if "ref1" in params else None)
+        r2 = _parse_ref(params["ref2"]) if "ref2" in params else None
+        if r1 is not None and r2 is not None:
+            return f"drag @{r1} @{r2}"
+        if r1 is not None and "x2" in params and "y2" in params:
+            return f"drag @{r1} {params['x2']} {params['y2']}"
+        if "x1" in params and "y1" in params and r2 is not None:
+            return f"drag {params['x1']} {params['y1']} @{r2}"
+        if all(k in params for k in ("x1", "y1", "x2", "y2")):
+            return f"drag {params['x1']} {params['y1']} {params['x2']} {params['y2']}"
+    if v == "scroll":
+        if "ref" in params and _parse_ref(params["ref"]) is not None:
+            return f"scroll @{_parse_ref(params['ref'])} {params.get('dx', '0')} {params.get('dy', '0')}"
+        if "x" in params and "y" in params:
+            return f"scroll {params['x']} {params['y']} {params.get('dx', '0')} {params.get('dy', '0')}"
     if v in ("type", "say", "open_app", "open_url", "done", "escalate"):
         val = params.get("text") or params.get("url") or params.get("app") or params.get("message") or next(iter(params.values()), "")
         if val:

@@ -582,7 +582,7 @@ def is_windows_admin_or_high_integrity() -> bool:
 
 
 def relaunch_windows_as_admin(executable: str | None = None, args: list[str] | None = None) -> bool:
-    """Prompt Windows UAC (`ShellExecuteW(..., 'runas', ...)`) to relaunch MiniSkydive elevated."""
+    """Prompt Windows UAC (`ShellExecuteW(..., 'runas', ...)`) to relaunch SkyDuplex elevated."""
     if sys.platform != "win32":
         return False
     _, _, _, shell32, _ = _get_uipi_dlls()
@@ -852,7 +852,7 @@ def check_windows_uipi_target(px: int | None = None, py: int | None = None) -> t
             return (
                 False,
                 f"Windows UIPI blocked: target window '{target_desc}' runs at {t_lbl}, "
-                f"higher than MiniSkydive ({_integrity_label(self_rid)}, UIAccess=0). "
+                f"higher than SkyDuplex ({_integrity_label(self_rid)}, UIAccess=0). "
                 "Please take over this step manually or click 'Restart as Admin' in Settings.",
             )
     return (True, "")
@@ -1420,18 +1420,27 @@ class WindowsExecutor:
         def _pt(rx: Any, ry: Any) -> tuple[int, int]:
             return map_windows_coords(rx, ry, frame=frame, primary_bounds=pbounds, coord_space=self.coord_space)
 
+        def _cmd_pt(x_key: str = "x", y_key: str = "y", dx_key: str = "display_x", dy_key: str = "display_y") -> tuple[int, int]:
+            if dx_key in cmd.args and dy_key in cmd.args:
+                ox, oy, pw, ph = pbounds
+                return (
+                    max(ox, min(ox + max(1, pw) - 1, int(round(float(cmd.args[dx_key]))))),
+                    max(oy, min(oy + max(1, ph) - 1, int(round(float(cmd.args[dy_key]))))),
+                )
+            return _pt(cmd.args[x_key], cmd.args[y_key])
+
         def _guard_uipi(tx: int | None = None, ty: int | None = None) -> None:
             allowed, reason = check_windows_uipi_target(tx, ty)
             if not allowed:
                 raise WindowsUIPIError(reason)
 
         if verb == "move":
-            px, py = _pt(cmd.args["x"], cmd.args["y"])
+            px, py = _cmd_pt()
             self._move_abs(px, py)
             return
 
         if verb in ("click", "right_click", "double_click"):
-            px, py = _pt(cmd.args["x"], cmd.args["y"])
+            px, py = _cmd_pt()
             _guard_uipi(px, py)
             self._move_abs(px, py)
             time.sleep(0.015)
@@ -1453,22 +1462,22 @@ class WindowsExecutor:
             return
 
         if verb == "mouse_down":
-            px, py = _pt(cmd.args["x"], cmd.args["y"])
+            px, py = _cmd_pt()
             _guard_uipi(px, py)
             self._move_abs(px, py)
             self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTDOWN)])
             return
 
         if verb == "mouse_up":
-            px, py = _pt(cmd.args["x"], cmd.args["y"])
+            px, py = _cmd_pt()
             _guard_uipi(px, py)
             self._move_abs(px, py)
             self._send_inputs([self._mouse_input(MOUSEEVENTF_LEFTUP)])
             return
 
         if verb == "drag":
-            x1, y1 = _pt(cmd.args["x1"], cmd.args["y1"])
-            x2, y2 = _pt(cmd.args["x2"], cmd.args["y2"])
+            x1, y1 = _cmd_pt("x1", "y1", "display_x1", "display_y1")
+            x2, y2 = _cmd_pt("x2", "y2", "display_x2", "display_y2")
             _guard_uipi(x1, y1)
             self._move_abs(x1, y1)
             time.sleep(0.015)
@@ -1526,7 +1535,7 @@ class WindowsExecutor:
             return
 
         if verb == "scroll":
-            px, py = _pt(cmd.args["x"], cmd.args["y"])
+            px, py = _cmd_pt()
             _guard_uipi(px, py)
             self._move_abs(px, py)
             dx = int(cmd.args.get("dx", 0))

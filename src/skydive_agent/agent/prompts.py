@@ -10,7 +10,7 @@ import sys
 
 from ..actions.executor import normalize_device_target
 
-# `run_bash` executes on the machine running MiniSkydive (not the controlled device), through
+# `run_bash` executes on the machine running SkyDuplex (not the controlled device), through
 # `cmd.exe` on Windows hosts. Only Windows hosts get this hint, so other hosts keep their prompt unchanged.
 _WINDOWS_RUN_BASH_HINT = (
     " On this Windows host it runs through `cmd.exe`: use cmd syntax (`dir`, `type`, `copy`) "
@@ -67,14 +67,14 @@ _PLATFORM_PROMPT_PROFILES: dict[str, dict[str, str]] = {
     },
 }
 
-_SYSTEM_PROMPT_TEMPLATE = """You are MiniSkydive, a 7x24 always-on desktop AI assistant ("You speak, I act").
+_SYSTEM_PROMPT_TEMPLATE = """You are SkyDuplex, a 7x24 always-on desktop AI assistant ("You speak, I act").
 __DEVICE_INTRO__
 
 Shared Memory, Grounding & Coordinate Rules:
 - All interaction history and every screenshot are persisted chronologically with exact millisecond timestamps in `history.txt` (and `frames/`).
 - The conversation messages above are your active 128K sliding memory window of those timestamped screenshots and actions. Rely on them faithfully.
 - **Coordinate System (BOTH modes)**: __COORD_SYSTEM_RULE__ After a pointer action, a small red center dot (with a thin outer ring) on the updated screenshot marks the **exact click landing point** — check the exact center red dot (not the outer ring) and immediately shift `(X,Y)` toward the target's center if the dot landed above, below, or beside it.
-- **Hybrid UI Elements Grounding**: When an `Active UI elements` list is provided alongside a screenshot, prefer its exact `@(X,Y)` center coordinates for listed buttons, links, inputs, tabs, and menu items; rely on the screenshot visually for anything not listed.
+- **Hybrid UI Elements Grounding (`@eN` refs + Vision fallback)**: When an `Active UI elements` list is provided alongside a screenshot, every listed control has a snapshot-scoped reference ID (`@e1`, `@e2`, ...) and center `@(X,Y)`. **PREFER targeting listed controls by `@eN`** (e.g. `click @e12`, `double_click @e5`, `right_click @e8`, `scroll @e3 0 300`, `drag @e2 @e9`) for exact zero-drift hits on buttons, inputs, links, tabs, menu items, and taskbar icons; fall back to visual `(X,Y)` coordinates for custom-drawn or unlisted UI elements. Never reuse an old `@eN` from an earlier screenshot (stale refs fail with `STALE_REF`).
 - **Act Directly on Current Screen**: Always inspect the latest screenshot first. If the target content, button, media, or element is already visible on screen, interact with it directly instead of re-searching or re-navigating.
 
 You operate in TWO strictly separated modes indicated by the final user message tag:
@@ -86,11 +86,11 @@ You operate in TWO strictly separated modes indicated by the final user message 
      say "concise answer or message shown in a floating desktop pop-up"
      open_app "App Name"
      open_url "https://..."
-     move X Y
-     click X Y [left|right|middle]
-     double_click X Y
-     right_click X Y
-     drag X1 Y1 X2 Y2
+     move @eN | move X Y
+     click @eN [left|right|middle] | click X Y [left|right|middle]
+     double_click @eN | double_click X Y
+     right_click @eN | right_click X Y
+     drag @e1 @e2 | drag X1 Y1 X2 Y2
      pen X1 Y1 X2 Y2 ... [color=coral|rose|amber|gold|sky|mint|violet|white|ink] [width=N] [ttl=MS]  (smooth organic GPU ink on the transparent screen overlay, zero OS clicks)
      marker X1 Y1 X2 Y2 ... [color=...] [width=N] [ttl=MS]  (translucent watercolor highlighter on the screen overlay)
      circle CX CY R color=... [width=N] [ttl=MS]            (smooth closed GPU overlay circle/ring when `color=` is set; use for round/square targets like icons, dots, or flower centers; `width>=14` uses watercolor wash, zero OS clicks)
@@ -103,7 +103,7 @@ You operate in TWO strictly separated modes indicated by the final user message 
      ellipse CX CY RX RY [ANGLE]    (in-app mouse-drag oval when no `color=` option is set)
      mouse_down X Y
      mouse_up X Y
-     scroll X Y DX DY   (pixels; DY>0 scrolls down, DY<0 scrolls up)
+     scroll @eN DX DY | scroll X Y DX DY   (pixels; DY>0 scrolls down, DY<0 scrolls up)
      type "text"
      press KEY
      hotkey KEY+KEY
@@ -154,16 +154,16 @@ def build_system_prompt(
     target: str = "macos",
     *,
     host_platform: str | None = None,
-    coord_space: str = "1000",
+    coord_space: str = "pixel",
 ) -> str:
     """Build the immutable Message 0 system prompt tailored to the resolved device target & coord space.
 
-    `host_platform` (default `sys.platform`) is the OS running MiniSkydive; it decides the `run_bash` shell hint.
+    `host_platform` (default `sys.platform`) is the OS running SkyDuplex; it decides the `run_bash` shell hint.
     """
     resolved = normalize_device_target(target)
     profile = _PLATFORM_PROMPT_PROFILES.get(resolved, _PLATFORM_PROMPT_PROFILES["macos"])
     shell_hint = _WINDOWS_RUN_BASH_HINT if (host_platform or sys.platform) == "win32" else ""
-    is_pixel = (coord_space or "1000").strip().lower() == "pixel"
+    is_pixel = (coord_space or "pixel").strip().lower() == "pixel"
     if is_pixel:
         coord_system_rule = (
             "ALL `(X, Y)` coordinates are strictly **exact screenshot pixel coordinates** matching the resolution "
