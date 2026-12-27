@@ -2,6 +2,30 @@
 
 本文档记录 **SkyDuplex** 的重要功能演进、架构重构与问题修复。版本号遵循语义化版本规范（[SemVer](https://semver.org/lang/zh-CN/)）。
 
+## [Unreleased]
+
+### 新增 (Added)
+- **`runs/` 离线可视化诊断与评测回放工具（`skydive_agent.diagnostics`）**：
+  - 新增 `src/skydive_agent/diagnostics/` 完整诊断引擎与 CLI（支持 `python -m skydive_agent.diagnostics`、`skydive-diag` 与 `skydive-agent diag`），自动容错解析 `events.jsonl` 并支持 `history.txt` 回退与 `low_think_summary` 回补。
+  - 生成**零外部依赖的自包含中文 HTML 诊断报告**，支持暗色/亮色主题、交互式时间轴回放（播放/倍速/快捷键/筛选）、每步操作前后截图对比、SVG 点击落点准星与拖拽箭头标注、UIA `@eN` 命中率与 `STALE_REF` 统计、反思耗时分布直方图与缓存命中率、8 类失败归因一键定位，以及全目录 `--all` 批量对比 `index.html`。
+  - 新增完整中文使用指南 [`docs/run-diagnostics.zh-CN.md`](docs/run-diagnostics.zh-CN.md) 与单元测试 [`tests/test_run_diagnostics.py`](tests/test_run_diagnostics.py)。
+- **全栈自动化测试大幅扩充**：
+  - Electron Vitest 测试由 4 文件 31 用例扩充至 **8 文件 67 用例**：覆盖全部 7 种实时语音协议 Adapter、`aecMic.ts`（WASAPI AEC 回退/音频调度/打断清空）、`FloatingBar` 核心交互逻辑及主进程 IPC/窗口/托盘/热键/提权边界。
+  - Python `pytest` 新增 5 组专题测试文件（新增 **87 个测试用例**），深度覆盖多屏高 DPI 坐标映射、UIPI 权限拦截降级、锁屏/切屏恢复、`windows_aec.py` 真实回声消除与重采样边界、模块化 session/runtime 契约与 `runs/` 离线诊断回放。
+
+### 重构 (Changed)
+- **Electron 实时语音引擎协议解耦**：将 `electron-app/src/renderer/realtime/manager.ts`（1,142 行 → 292 行）拆分为 7 种协议高内聚独立 Adapter（MiniCPM-o 5.5 / Qwen-Omni / GLM / OpenAI / Gemini Live / Local Omni / Local ASR）与公共契约/预设/工具调度模块，并抽离 `floatingBarLogic.ts`、`relaunchAdmin.ts` 与 `ipcHandlers.ts`。
+- **Python 后端三大核心巨型模块高内聚拆解（100% 向后兼容）**：
+  - `src/skydive_agent/actions/windows_executor.py`（1,677 行 → 509 行）拆分为 `windows_win32.py`、`windows_uipi.py`、`windows_screen.py`、`windows_input.py`、`windows_apps.py` 五大模块并保留门面重导出与 monkeypatch 穿透。
+  - `src/skydive_agent/api/skydive_session.py`（1,652 行 → 686 行）拆分为 `overlay_ink.py`、`command_translator.py`、`wire_executor.py`、`session_audio.py`、`session_screen.py`、`session_events.py` 六大模块。
+  - `src/skydive_agent/agent/runtime.py`（1,914 行 → 729 行）拆分为 `frame_capture.py`、`turn_context.py`、`fast_executor.py`、`reflect_runner.py`、`voice_watch.py` 五大模块。
+
+### 修复 (Fixed)
+- 修复 `src/skydive_agent/audio/windows_aec.py` 在设备重连初始化临时失败后可能以空 `dmo` 调用 COM `ProcessOutput` 的潜在崩溃隐患，并加固 `resample_pcm16_mono` 对非法采样率与奇数字节残缺帧的防御校验。
+- 加固 `windows_executor` 在 `drag` / `hotkey` 执行异常时的修饰键与按键释放隔离以及 GDI 截屏句柄零泄漏保护。
+
+---
+
 ## [0.0.2] - 2026-12-27
 
 ### 新增 (Added)

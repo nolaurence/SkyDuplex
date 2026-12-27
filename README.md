@@ -176,6 +176,7 @@ SkyDuplex/
 │   ├── api/                 # Starlette HTTP/WS server & loopback security guard
 │   ├── audio/               # Silero VAD, SenseVoice local ASR, Windows AEC
 │   ├── context/             # Append-only KV-friendly context & cross-app Computer Memory
+│   ├── diagnostics/         # Offline runs/ replay, UIA @eN metrics & self-contained HTML report CLI
 │   ├── llm/                 # OpenAI-compat VLM client, Antigravity ACP provider, Realtime bridge
 │   ├── models/              # Zero-PyTorch GGUF model manager & llama-omni-server runner
 │   └── sidecar/             # Sidecar engine, fast-path dispatch, risk safety gate
@@ -193,14 +194,20 @@ SkyDuplex/
 ## Development & Testing
 
 ```bash
-# Typecheck and build the Electron app
+# Typecheck, test, and build the Electron app
 cd electron-app
 npm run typecheck
+npm test
 npm run build
 
 # Run Python backend unit & regression tests
 pytest
+
+# Generate offline self-contained HTML diagnostic replay report for runs/
+python -m skydive_agent.diagnostics report runs/<run_id> -o report.html
 ```
+
+See [`docs/run-diagnostics.zh-CN.md`](docs/run-diagnostics.zh-CN.md) for the offline replay & evaluation guide.
 
 ## Acknowledgments & License
 

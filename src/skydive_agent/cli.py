@@ -1,4 +1,4 @@
-"""CLI entrypoint for skydive-agent (`serve` | `asr-serve` | `mic` | `smoke`)."""
+"""CLI entrypoint for skydive-agent (`serve` | `asr-serve` | `mic` | `smoke` | `diag`)."""
 from __future__ import annotations
 
 import argparse
@@ -76,7 +76,23 @@ def main(argv: list[str] | None = None) -> None:
     sm.add_argument("--text", default="Click the Search Box and type hello world")
     sm.add_argument("--max-steps", type=int, default=2)
 
-    args = parser.parse_args(argv)
+    dg = sub.add_parser(
+        "diag",
+        add_help=False,
+        help="生成 runs/ 离线可视化诊断与评测回放报告（转发至 skydive_agent.diagnostics）",
+    )
+    dg.add_argument("diag_args", nargs=argparse.REMAINDER, help="透传给 skydive_agent.diagnostics 的全部参数")
+
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "diag":
+        from .diagnostics.cli import main as diag_main
+
+        rc = diag_main(raw_argv[1:])
+        if rc != 0:
+            raise SystemExit(rc)
+        return
+
+    args = parser.parse_args(raw_argv)
 
     if args.cmd == "serve":
         from pathlib import Path

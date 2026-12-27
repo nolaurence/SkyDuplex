@@ -176,6 +176,7 @@ SkyDuplex/
 │   ├── api/                 # Starlette HTTP/WS 服务与回环安全防护
 │   ├── audio/               # Silero VAD、SenseVoice 本地流式 ASR、Windows AEC
 │   ├── context/             # KV 缓存友好上下文与跨软件 Computer Memory
+│   ├── diagnostics/         # runs/ 离线可视化回放、UIA @eN 统计与零依赖 HTML 诊断报告工具
 │   ├── llm/                 # OpenAI 兼容 VLM 客户端、Antigravity ACP、Realtime 桥接
 │   ├── models/              # 零 PyTorch 本地 GGUF 模型管理与 llama-omni-server 启动器
 │   └── sidecar/             # Sidecar 引擎主循环、快路径与高危动作安全闸门
@@ -193,14 +194,20 @@ SkyDuplex/
 ## 开发与测试
 
 ```bash
-# Electron 类型检查与构建
+# Electron 类型检查、单元测试与构建
 cd electron-app
 npm run typecheck
+npm test
 npm run build
 
 # 运行 Python 后端测试套件
 pytest
+
+# 生成 runs/ 离线可视化诊断与评测回放报告（零外部依赖单文件 HTML）
+python -m skydive_agent.diagnostics report runs/<run_id> -o report.html
 ```
+
+详细离线诊断与评测用法请参阅 [`docs/run-diagnostics.zh-CN.md`](docs/run-diagnostics.zh-CN.md)。
 
 ## 致谢与开源协议
 
