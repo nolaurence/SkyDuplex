@@ -109,6 +109,8 @@ class ContextConfig:
     max_summary_chars: int = 3200
     image_token_estimate: int = 900
     runs_dir: str = "runs"
+    runs_max_count: int = 30  # max historical session directories retained in runs_dir (0 = unlimited)
+    runs_max_age_days: float = 14.0  # max age in days for historical session directories (0 = unlimited)
     persistent_desktop_memory: bool = True
     desktop_memory_id: str = "desktop"
     restore_recent_memory: bool = True
@@ -337,4 +339,14 @@ def load_config(path: str | Path | None = None) -> AppConfig:
         cfg.agent.adb_serial = v.strip()
     if v := os.environ.get("SKYDIVE_ADB_PATH"):
         cfg.agent.adb_path = v.strip()
+    if v := os.environ.get("SKYDIVE_RUNS_MAX_COUNT"):
+        try:
+            cfg.context.runs_max_count = max(0, int(v.strip()))
+        except ValueError:
+            pass
+    if v := os.environ.get("SKYDIVE_RUNS_MAX_AGE_DAYS"):
+        try:
+            cfg.context.runs_max_age_days = max(0.0, float(v.strip()))
+        except ValueError:
+            pass
     return cfg

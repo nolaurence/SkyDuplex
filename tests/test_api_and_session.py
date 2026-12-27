@@ -1148,6 +1148,8 @@ def test_mcp_protocol_initialize_list_and_dry_run_actions() -> None:
 def test_mcp_stdio_subprocess_roundtrip() -> None:
     env = dict(os.environ)
     env["SKYDIVE_MCP_DRY_RUN"] = "1"
+    src_dir = str(Path(__file__).resolve().parents[1] / "src")
+    env["PYTHONPATH"] = src_dir + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
     proc = subprocess.Popen(
         [sys.executable, "-m", "skydive_agent.mcp_server"],
         stdin=subprocess.PIPE,

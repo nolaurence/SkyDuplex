@@ -85,12 +85,17 @@ class SessionManager:
                 if hasattr(self.base.llm, "for_session")
                 else self.base.llm
             )
+            active_ids = {self.base.session_id, *self._sessions.keys(), *self._app_sessions.keys()}
             rt = SkyDiveRuntime(
                 cfg,
                 llm=session_llm,
                 asr=self.base.asr,
                 executor=self.base.executor if self.base._custom_executor else None,
-                history=HistoryStore(cfg.context.runs_dir, session_id=sid),
+                history=HistoryStore.from_config(
+                    cfg.context,
+                    session_id=sid,
+                    protected_session_ids=active_ids,
+                ),
                 frame_provider=self.base._frame_provider,
             )
             self._sessions[sid] = rt

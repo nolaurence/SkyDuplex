@@ -1,7 +1,7 @@
-# MiniSkydive configuration
+# SkyDuplex configuration
 # Compatible with any OpenAI-style Vision LLM API and ASR endpoint.
 # Every URL, model, and API token below can be set here, via `.env.local`,
-# via `POST /v1/config`, or directly inside the macOS App UI.
+# via `POST /v1/config`, or directly inside the SkyDuplex Settings UI.
 
 [server]
 host = "127.0.0.1"  # keep on loopback: the API has no login
@@ -35,6 +35,8 @@ compact_evicted_summary = true
 prefill_on_rollover = true
 image_token_estimate = 900
 runs_dir = "runs"
+runs_max_count = 30  # auto-prune oldest archived session dirs beyond this count (0 = unlimited)
+runs_max_age_days = 14  # auto-prune archived session dirs older than N days (0 = unlimited)
 
 [vad]
 # Runs locally on CPU via Silero ONNX (no GPU needed); only detected speech WAV is sent to ASR

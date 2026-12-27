@@ -172,7 +172,11 @@ class SidecarSession:
             llm=session_llm,
             asr=base_runtime.asr,
             executor=self._guarded_executor,
-            history=HistoryStore(cfg.context.runs_dir, session_id=self.session_id),
+            history=HistoryStore.from_config(
+                cfg.context,
+                session_id=self.session_id,
+                protected_session_ids={base_runtime.session_id},
+            ),
             frame_provider=self._provide_frame,
         )
         self.runtime.on_event(self._on_runtime_event)

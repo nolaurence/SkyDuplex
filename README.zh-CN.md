@@ -31,9 +31,9 @@
   - 支持自然**打断（Barge-in）**与非阻塞异步工具调度（`run_cua` / `steer_cua` / `stop_cua` / `confirm_cua`），开口即可中断播报、调整目标或终止任务。
 - **快慢双脑执行 Sidecar（快执行 + 深度反思）**
   - 后台执行大脑同时支持 **Antigravity ACP** 独立 OAuth 登录与任意 **OpenAI 兼容视觉大模型 API**（DeepSeek、Qwen-VL、OpenAI、本地 vLLM / SGLang 等）。
-  - 集成 **Turbo 反思加速**、动态局部裁图、归一化 `0..1000` 坐标空间与跨软件长程 **Computer Memory** 历史回溯。
+  - 集成 **Turbo 反思加速**、原生像素坐标空间（默认 `coord_space = "pixel"`，可选 `0..1000` 归一化模式）、点击落点标记反馈与跨软件长程 **Computer Memory** 历史回溯。
 - **视觉 + 无障碍树混合感知**
-  - 结合实时截屏视觉理解与轻量级跨平台 **macOS AX Tree / Windows UIA** 控件树感知（`ui_tree_enabled`），显著提升点击定位精度与速度，不可用时自动无感回退至纯视觉模式。
+  - 结合实时截屏视觉理解与轻量级跨平台 **macOS AX Tree / Windows UIA** 控件树感知（`ui_tree_enabled`，Windows 端支持批量 `IUIAutomationCacheRequest` 与任务栏抓取），通过快照级 **`@eN` 控件引用**（如 `click @e1`）与防漂移 `STALE_REF` 保护显著提升点击定位精度与速度，不可用时自动无感回退至纯视觉模式。
 - **沉浸式跨平台桌面交互界面**
   - **悬浮毛玻璃控制条**：无边框透明置顶胶囊条，自带截屏自排除（`setContentProtection`），避免视觉模型误读自身 UI。
   - **全屏虚拟 AI 光标与实时字幕**：点击穿透覆盖层，以靛青光标、点击涟漪和底部字幕直观呈现每一步操作意图。
@@ -157,7 +157,7 @@ npm run dist:mac
 | `Ctrl + Shift + Space` / `Cmd + Shift + Space` | 唤醒 / 暂停实时语音监听 |
 | `Ctrl + Shift + Esc` / `Cmd + Shift + Esc` | 全局立即急停当前任务（Emergency Abort） |
 
-后端核心运行参数（128K 上下文窗口、Silero VAD / SenseVoice ASR、`coord_space = "1000"`、`reflect_mode = "turbo"`、`ui_tree_enabled`、主动视觉监听与回环安全校验）均集中在 [`config.toml`](config.toml)，并可在设置界面实时调整。
+后端核心运行参数（128K 上下文窗口、`runs/` 历史目录自动轮转清理 `runs_max_count = 30` / `runs_max_age_days = 14`、Silero VAD / SenseVoice ASR、`coord_space = "pixel"`、`reflect_mode = "turbo"`、`ui_tree_enabled`、主动视觉监听与回环安全校验）均集中在 [`config.toml`](config.toml)，并可在设置界面实时调整。
 
 ## 目录结构
 

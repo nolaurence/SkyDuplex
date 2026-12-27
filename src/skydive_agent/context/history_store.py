@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import re
 import shlex
+import shutil
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -262,6 +263,112 @@ def parse_recall_directive(plan: str) -> dict[str, Any] | None:
     return {**base_res, "keyword": " ".join(cleaned).strip()}
 
 
+def _is_session_run_dir(path: Path) -> bool:
+    """Return True only for genuine SkyDuplex/Skydive session directories (never unrelated folders)."""
+    try:
+        if path.is_symlink() or not path.is_dir():
+            return False
+        return (
+            (path / "history.txt").is_file()
+            or (path / "events.jsonl").is_file()
+            or (path / "frames").is_dir()
+        )
+    except OSError:
+        return False
+
+
+def _session_dir_mtime(path: Path) -> float:
+    """Return the latest modification timestamp across a session directory and its core files."""
+    latest = 0.0
+    for cand in (path, path / "history.txt", path / "events.jsonl", path / "frames"):
+        try:
+            st = cand.stat()
+            if st.st_mtime > latest:
+                latest = st.st_mtime
+        except OSError:
+            continue
+    return latest
+
+
+def prune_old_runs(
+    runs_dir: str | Path,
+    *,
+    max_runs: int | None = None,
+    max_age_days: float | None = None,
+    keep_session_ids: set[str] | frozenset[str] = frozenset(),
+    now: float | None = None,
+) -> list[Path]:
+    """Safely prune oldest archived session directories under `runs_dir`.
+
+    - Only deletes genuine session directories containing `history.txt`, `events.jsonl`, or `frames/`.
+    - Never follows or deletes symlinks.
+    - Never deletes any session listed in `keep_session_ids`.
+    - Applies both age-based (`max_age_days > 0`) and count-based (`max_runs > 0`) retention policies.
+    - Silently ignores locked/in-use directories (`OSError`) so session startup is never disrupted.
+    """
+    use_count = max_runs is not None and int(max_runs) > 0
+    use_age = max_age_days is not None and float(max_age_days) > 0.0
+    if not use_count and not use_age:
+        return []
+
+    root = Path(runs_dir).expanduser()
+    try:
+        if not root.is_dir():
+            return []
+        root_resolved = root.resolve()
+    except OSError:
+        return []
+
+    now_ts = float(now) if now is not None else time.time()
+    age_cutoff = now_ts - (float(max_age_days) * 86400.0) if use_age else None
+    keep = {str(sid) for sid in keep_session_ids if sid}
+
+    protected_count = 0
+    eligible: list[tuple[float, Path]] = []
+    try:
+        children = list(root.iterdir())
+    except OSError:
+        return []
+
+    for child in children:
+        if not _is_session_run_dir(child):
+            continue
+        try:
+            child_resolved = child.resolve()
+            child_resolved.relative_to(root_resolved)
+        except (OSError, ValueError):
+            continue
+        if child.name in keep:
+            protected_count += 1
+            continue
+        eligible.append((_session_dir_mtime(child), child))
+
+    # Sort newest first so we retain the most recent sessions.
+    eligible.sort(key=lambda item: (item[0], item[1].name), reverse=True)
+
+    to_delete: list[Path] = []
+    survivors: list[tuple[float, Path]] = []
+    for mtime, path in eligible:
+        if age_cutoff is not None and mtime < age_cutoff:
+            to_delete.append(path)
+        else:
+            survivors.append((mtime, path))
+
+    if use_count:
+        keep_extra = max(0, int(max_runs) - protected_count)  # type: ignore[arg-type]
+        if len(survivors) > keep_extra:
+            to_delete.extend(path for _mtime, path in survivors[keep_extra:])
+
+    removed: list[Path] = []
+    for victim in to_delete:
+        try:
+            shutil.rmtree(victim)
+            removed.append(victim)
+        except OSError:
+            continue
+    return removed
+
+
 class HistoryStore:
     def __init__(
         self,
@@ -269,6 +376,9 @@ class HistoryStore:
         session_id: str | None = None,
         *,
         include_legacy_sessions: bool = False,
+        max_runs: int | None = None,
+        max_age_days: float | None = None,
+        protected_session_ids: set[str] | frozenset[str] = frozenset(),
     ):
         self.session_id = session_id or (
             datetime.now().strftime("%Y%m%d-%H%M%S-") + uuid.uuid4().hex[:6]
@@ -301,6 +411,39 @@ class HistoryStore:
             self._append_line(
                 f"=== SKYDIVE-AGENT SESSION {self.session_id} RESUMED AT {format_ts()} ==="
             )
+        if (max_runs is not None and int(max_runs) > 0) or (max_age_days is not None and float(max_age_days) > 0.0):
+            keep_ids = set(protected_session_ids)
+            keep_ids.add(self.session_id)
+            prune_old_runs(
+                self.runs_root,
+                max_runs=max_runs,
+                max_age_days=max_age_days,
+                keep_session_ids=keep_ids,
+            )
+
+    @classmethod
+    def from_config(
+        cls,
+        ctx_cfg: Any,
+        *,
+        session_id: str | None = None,
+        include_legacy_sessions: bool = False,
+        protected_session_ids: set[str] | frozenset[str] = frozenset(),
+    ) -> HistoryStore:
+        """Create a HistoryStore applying `ContextConfig` retention (`runs_max_count` / `runs_max_age_days`)."""
+        keep = set(protected_session_ids)
+        if getattr(ctx_cfg, "persistent_desktop_memory", False):
+            desktop_id = str(getattr(ctx_cfg, "desktop_memory_id", "") or "").strip()
+            if desktop_id:
+                keep.add(desktop_id)
+        return cls(
+            getattr(ctx_cfg, "runs_dir", "runs"),
+            session_id=session_id,
+            include_legacy_sessions=include_legacy_sessions,
+            max_runs=getattr(ctx_cfg, "runs_max_count", None),
+            max_age_days=getattr(ctx_cfg, "runs_max_age_days", None),
+            protected_session_ids=keep,
+        )
 
     @staticmethod
     def _scan_max_frame_seq(path: Path) -> int:

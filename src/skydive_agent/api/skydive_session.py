@@ -621,10 +621,11 @@ class SkydiveAppSession:
             llm=session_llm,
             asr=base_runtime.asr,
             executor=self._wire_executor,
-            history=HistoryStore(
-                cfg.context.runs_dir,
+            history=HistoryStore.from_config(
+                cfg.context,
                 session_id=memory_id,
                 include_legacy_sessions=cfg.context.persistent_desktop_memory,
+                protected_session_ids={base_runtime.session_id},
             ),
             frame_provider=self._provide_latest_frame,
             fresh_frame_provider=self._capture_fresh_frame,

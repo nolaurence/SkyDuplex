@@ -31,9 +31,9 @@ By decoupling the **real-time multimodal voice loop** from **multi-step GUI plan
   - Live **barge-in** interruption: start speaking anytime to cut in, redirect (`steer_cua`), or stop (`stop_cua`) running tasks without blocking the audio stream.
 - **Dual-Brain Execution Sidecar (Fast Action + Deep Reflection)**
   - Supports **Antigravity ACP** standalone OAuth login as well as any **OpenAI-compatible Vision LLM API** (DeepSeek, Qwen-VL, OpenAI, vLLM, SGLang, etc.).
-  - **Turbo reflection**, dynamic screenshot cropping, normalized `0..1000` coordinate grounding, and cross-app **Computer Memory** for long-horizon context recall.
+  - **Turbo reflection**, native pixel coordinate grounding (`coord_space = "pixel"`, with optional `0..1000` normalized mode), pointer landing feedback, and cross-app **Computer Memory** for long-horizon context recall.
 - **Hybrid Visual + Accessibility Perception**
-  - Combines live screen capture with lightweight **macOS AX Tree** and **Windows UIA** element inspection (`ui_tree_enabled`) for faster, more accurate targeting, plus silent fallback to pure vision when needed.
+  - Combines live screen capture with lightweight **macOS AX Tree** and **Windows UIA** element inspection (`ui_tree_enabled`, batched `IUIAutomationCacheRequest` + Windows taskbar capture) and snapshot-scoped **`@eN` element references** (e.g. `click @e1`, with fail-closed `STALE_REF` guard), plus silent fallback to pure vision when needed.
 - **Native-Feel Floating Desktop UI**
   - **Floating Companion Pill**: Frameless, translucent always-on-top control bar automatically excluded from screen capture (`setContentProtection`) so the vision model never gets distracted by the UI.
   - **Virtual AI Cursor & Live Subtitles**: Full-screen click-through overlay visualizing where the agent clicks, scrolls, or types with animated ripples and real-time captions.
@@ -157,7 +157,7 @@ Output: `release/SkyDuplex-<version>-arm64.dmg`
 | `Ctrl + Shift + Space` / `Cmd + Shift + Space` | Wake / pause voice interaction |
 | `Ctrl + Shift + Esc` / `Cmd + Shift + Esc` | Emergency abort current task immediately |
 
-Core backend tuning parameters (context window, VAD/ASR, `coord_space = "1000"`, `reflect_mode = "turbo"`, `ui_tree_enabled`, `proactive_screen_watch`, loopback security) live in [`config.toml`](config.toml) and can also be adjusted from the Settings UI.
+Core backend tuning parameters (context window, `runs/` retention `runs_max_count = 30` / `runs_max_age_days = 14`, VAD/ASR, `coord_space = "pixel"`, `reflect_mode = "turbo"`, `ui_tree_enabled`, `proactive_screen_watch`, loopback security) live in [`config.toml`](config.toml) and can also be adjusted from the Settings UI.
 
 ## Project Structure
 
