@@ -1,4 +1,4 @@
-import { app, dialog, ipcMain, Menu, nativeTheme, session, shell, systemPreferences, Tray } from "electron";
+import { app, Menu, nativeTheme, session, Tray } from "electron";
 import fs from "node:fs";
 import http from "node:http";
 import path from "node:path";
@@ -6,16 +6,12 @@ import {
   DEFAULT_APP_SETTINGS,
   type AppSettings,
   type ConfirmRequestMessage,
-  type MacOSPermissionsSnapshot,
-  type RelaunchAsAdminResult,
   type WindowsElevationStatus,
 } from "../shared/protocol";
-import {
-  buildWindowsElevationPlan,
-  detectWindowsElevation,
-  launchElevatedWindowsProcess,
-} from "./elevation";
+import { detectWindowsElevation } from "./elevation";
 import { registerGlobalHotkeys, unregisterGlobalHotkeys } from "./hotkeys";
+import { registerMainIpcHandlers } from "./ipcHandlers";
+import { createAdminRelaunchController } from "./relaunchAdmin";
 import { loadSettingsFromDir, persistSettingsToDir } from "./settingsStore";
 import { SidecarManager } from "./sidecar";
 import { setupTray } from "./tray";
@@ -84,7 +80,6 @@ let windows: WindowManager | null = null;
 let tray: Tray | null = null;
 let staticServer: http.Server | null = null;
 let cachedElevationStatus: WindowsElevationStatus | null = null;
-let relaunchAsAdminInProgress = false;
 
 function getWindowsElevation(): WindowsElevationStatus {
   if (!cachedElevationStatus) {
@@ -93,44 +88,29 @@ function getWindowsElevation(): WindowsElevationStatus {
   return cachedElevationStatus;
 }
 
-async function performRelaunchAsAdmin(): Promise<RelaunchAsAdminResult> {
-  if (process.platform !== "win32") {
-    return { ok: false, error: "仅 Windows 平台支持以管理员身份重启" };
-  }
-  if (relaunchAsAdminInProgress) {
-    return { ok: false, error: "正在等待管理员权限确认..." };
-  }
-  relaunchAsAdminInProgress = true;
-  try {
-    // 先优雅停止当前非管理员 Sidecar，避免新管理员实例误复用旧非提权 Sidecar 端口
+const adminRelaunchController = createAdminRelaunchController({
+  isPackaged: () => app.isPackaged,
+  execPath: () => process.execPath,
+  argv: () => process.argv,
+  cwd: () => process.cwd(),
+  stopSidecar: async () => {
     if (sidecar) {
       await sidecar.stop();
     }
-    // 释放单实例锁，确保新拉起的管理员实例可立即获取单实例锁
-    app.releaseSingleInstanceLock();
-
-    const plan = buildWindowsElevationPlan({
-      isPackaged: app.isPackaged,
-      execPath: process.execPath,
-      argv: process.argv,
-      cwd: app.isPackaged ? path.dirname(process.execPath) : process.cwd(),
-    });
-    const res = await launchElevatedWindowsProcess(plan);
-    if (res.ok) {
-      setImmediate(() => app.quit());
-      return res;
-    }
-
-    // 用户取消 UAC 或拉起失败时恢复单实例锁与 Sidecar
-    app.requestSingleInstanceLock();
+  },
+  startSidecar: () => {
     if (sidecar) {
       void sidecar.start();
     }
-    return res;
-  } finally {
-    relaunchAsAdminInProgress = false;
-  }
-}
+  },
+  releaseSingleInstanceLock: () => app.releaseSingleInstanceLock(),
+  requestSingleInstanceLock: () => app.requestSingleInstanceLock(),
+  scheduleQuit: () => {
+    setImmediate(() => app.quit());
+  },
+});
+
+const performRelaunchAsAdmin = () => adminRelaunchController.relaunchAsAdmin();
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
@@ -194,143 +174,6 @@ if (!gotLock) {
       windows?.broadcast("theme:changed", nativeTheme.shouldUseDarkColors ? "dark" : "light");
     });
 
-    // IPC handlers
-    ipcMain.handle("theme:get", () => (nativeTheme.shouldUseDarkColors ? "dark" : "light"));
-    ipcMain.handle("settings:get", () => currentSettings);
-    ipcMain.handle("settings:save", (_ev, partial: Partial<AppSettings>) => {
-      currentSettings = { ...currentSettings, ...partial };
-      persistSettings(currentSettings);
-      registerHotkeys();
-      windows?.broadcast("settings:changed", currentSettings);
-      return currentSettings;
-    });
-    ipcMain.handle("sidecar:status", () => sidecar?.getStatus());
-    ipcMain.handle("sidecar:restart", async () => (sidecar ? sidecar.restart() : null));
-
-    const readMacOSPermissions = (): MacOSPermissionsSnapshot => {
-      if (process.platform !== "darwin") {
-        return {
-          platform: process.platform,
-          isMacOS: false,
-          microphone: "granted",
-          screen: "granted",
-          accessibility: true,
-        };
-      }
-      const norm = (v: string): MacOSPermissionsSnapshot["microphone"] =>
-        v === "granted" || v === "denied" || v === "not-determined" || v === "restricted" ? v : "unknown";
-      return {
-        platform: process.platform,
-        isMacOS: true,
-        microphone: norm(systemPreferences.getMediaAccessStatus("microphone")),
-        screen: norm(systemPreferences.getMediaAccessStatus("screen")),
-        accessibility: systemPreferences.isTrustedAccessibilityClient(false),
-      };
-    };
-
-    ipcMain.handle("permissions:get-macos", () => readMacOSPermissions());
-    ipcMain.handle(
-      "permissions:request-macos",
-      async (_ev, kind: "microphone" | "screen" | "accessibility") => {
-        if (process.platform !== "darwin") {
-          return readMacOSPermissions();
-        }
-        if (kind === "microphone") {
-          const cur = systemPreferences.getMediaAccessStatus("microphone");
-          if (cur === "not-determined") {
-            await systemPreferences.askForMediaAccess("microphone");
-          } else if (cur !== "granted") {
-            await shell.openExternal(
-              "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
-            );
-          }
-        } else if (kind === "accessibility") {
-          systemPreferences.isTrustedAccessibilityClient(true);
-          await shell.openExternal(
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-          );
-        } else if (kind === "screen") {
-          await shell.openExternal(
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
-          );
-        }
-        return readMacOSPermissions();
-      }
-    );
-    ipcMain.handle("permissions:get-windows-elevation", () => getWindowsElevation());
-    ipcMain.handle("app:relaunch-as-admin", () => performRelaunchAsAdmin());
-    ipcMain.handle("app:relaunch", () => {
-      app.relaunch();
-      app.quit();
-    });
-    ipcMain.handle("window:open-settings", () => {
-      windows?.openSettings();
-    });
-    ipcMain.on("window:blur-bar", () => {
-      windows?.blurFloatingBar();
-    });
-    ipcMain.on("window:resize-bar", (_ev, height: number) => {
-      windows?.resizeFloatingBar(height);
-    });
-    ipcMain.handle("shell:open-external", async (_ev, url: string) => {
-      if (typeof url === "string" && /^https?:\/\//i.test(url)) {
-        await shell.openExternal(url);
-      }
-    });
-    ipcMain.handle("dialog:pick-directory", async (_ev, defaultPath?: string) => {
-      const parentWin = windows?.settingsWindow && !windows.settingsWindow.isDestroyed()
-        ? windows.settingsWindow
-        : undefined;
-      const opts: Electron.OpenDialogOptions = {
-        title: "选择本地模型存储目录",
-        properties: ["openDirectory", "createDirectory"],
-        ...(defaultPath && fs.existsSync(defaultPath) ? { defaultPath } : {}),
-      };
-      const res = parentWin
-        ? await dialog.showOpenDialog(parentWin, opts)
-        : await dialog.showOpenDialog(opts);
-      if (res.canceled || !res.filePaths.length) {
-        return null;
-      }
-      return res.filePaths[0];
-    });
-    ipcMain.handle("dialog:pick-gguf", async (_ev, defaultPath?: string) => {
-      const parentWin = windows?.settingsWindow && !windows.settingsWindow.isDestroyed()
-        ? windows.settingsWindow
-        : undefined;
-      const opts: Electron.OpenDialogOptions = {
-        title: "选择本地 GGUF 模型权重文件（可多选主权重与 mmproj）",
-        properties: ["openFile", "multiSelections"],
-        filters: [{ name: "GGUF 量化模型", extensions: ["gguf"] }],
-        ...(defaultPath && fs.existsSync(defaultPath) ? { defaultPath } : {}),
-      };
-      const res = parentWin
-        ? await dialog.showOpenDialog(parentWin, opts)
-        : await dialog.showOpenDialog(opts);
-      if (res.canceled || !res.filePaths.length) {
-        return [];
-      }
-      return res.filePaths;
-    });
-    ipcMain.handle("shell:open-path", async (_ev, dirPath: string) => {
-      if (typeof dirPath === "string" && dirPath.trim()) {
-        fs.mkdirSync(dirPath, { recursive: true });
-        await shell.openPath(dirPath);
-      }
-    });
-    ipcMain.on("overlay:cursor", (_ev, target) => {
-      windows?.overlayWindow?.webContents.send("overlay:cursor", target);
-    });
-    ipcMain.handle("confirm:open", (_ev, req: ConfirmRequestMessage) => {
-      activeConfirmId = req.confirmId;
-      windows?.openConfirmDialog(req);
-    });
-    ipcMain.handle("confirm:decide", (_ev, data: { confirmId: string; approved: boolean }) => {
-      activeConfirmId = null;
-      windows?.closeConfirmDialog();
-      windows?.broadcast("confirm:decided", data);
-    });
-
     const registerHotkeys = () => {
       registerGlobalHotkeys({
         wakeHotkey: currentSettings.wakeHotkey,
@@ -362,6 +205,31 @@ if (!gotLock) {
         },
       });
     };
+
+    registerMainIpcHandlers({
+      getSettings: () => currentSettings,
+      saveSettings: (partial: Partial<AppSettings>) => {
+        currentSettings = { ...currentSettings, ...partial };
+        persistSettings(currentSettings);
+        registerHotkeys();
+        windows?.broadcast("settings:changed", currentSettings);
+        return currentSettings;
+      },
+      getSidecarStatus: () => sidecar?.getStatus(),
+      restartSidecar: async () => (sidecar ? sidecar.restart() : null),
+      getWindows: () => windows,
+      getWindowsElevation: () => getWindowsElevation(),
+      relaunchAsAdmin: () => performRelaunchAsAdmin(),
+      onConfirmOpen: (req: ConfirmRequestMessage) => {
+        activeConfirmId = req.confirmId;
+        windows?.openConfirmDialog(req);
+      },
+      onConfirmDecide: (data: { confirmId: string; approved: boolean }) => {
+        activeConfirmId = null;
+        windows?.closeConfirmDialog();
+        windows?.broadcast("confirm:decided", data);
+      },
+    });
 
     registerHotkeys();
 

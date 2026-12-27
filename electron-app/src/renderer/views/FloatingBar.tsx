@@ -1,7 +1,6 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   DEFAULT_APP_SETTINGS,
-  isUipiBlockedMessage,
   type AppSettings,
   type EngineState,
   type SidecarToClientMessage,
@@ -9,92 +8,18 @@ import {
 import { MSIcons, MSStatusOrb, MSWaveform } from "../components/MSComponents";
 import { RealtimeVoiceManager } from "../realtime/manager";
 import { SidecarClient } from "../sidecar/client";
-
-interface PhaseDisplay {
-  label: string;
-  color: string;
-  tint: string;
-  border: string;
-  busy: boolean;
-}
-
-function resolvePhaseDisplay(
-  sidecarConnected: boolean,
-  engineState: EngineState,
-  voiceActive: boolean,
-  micLevel: number
-): PhaseDisplay {
-  if (!sidecarConnected) {
-    return {
-      label: "SYNC",
-      color: "var(--ms-amber)",
-      tint: "rgba(245, 158, 11, 0.14)",
-      border: "rgba(245, 158, 11, 0.55)",
-      busy: false,
-    };
-  }
-  if (engineState === "error") {
-    return {
-      label: "ERROR",
-      color: "var(--ms-rose)",
-      tint: "rgba(251, 113, 133, 0.15)",
-      border: "rgba(251, 113, 133, 0.65)",
-      busy: false,
-    };
-  }
-  if (engineState === "waiting_confirm") {
-    return {
-      label: "CONFIRM",
-      color: "var(--ms-amber)",
-      tint: "rgba(245, 158, 11, 0.16)",
-      border: "rgba(245, 158, 11, 0.72)",
-      busy: true,
-    };
-  }
-  if (engineState === "planning") {
-    return {
-      label: "PLANNING",
-      color: "var(--ms-indigo-hi)",
-      tint: "rgba(99, 102, 241, 0.16)",
-      border: "rgba(99, 102, 241, 0.72)",
-      busy: true,
-    };
-  }
-  if (engineState === "acting") {
-    return {
-      label: "ACTION",
-      color: "var(--ms-sky)",
-      tint: "rgba(34, 211, 238, 0.16)",
-      border: "rgba(34, 211, 238, 0.72)",
-      busy: true,
-    };
-  }
-  if (voiceActive) {
-    if (micLevel > 0.16) {
-      return {
-        label: "HEARING",
-        color: "var(--ms-sky)",
-        tint: "rgba(34, 211, 238, 0.16)",
-        border: "rgba(34, 211, 238, 0.72)",
-        busy: false,
-      };
-    }
-    return {
-      label: "LIVE",
-      color: "var(--ms-emerald)",
-      tint: "rgba(16, 185, 129, 0.15)",
-      border: "rgba(16, 185, 129, 0.68)",
-      busy: false,
-    };
-  }
-  return {
-    label: "PAUSED",
-    color: "var(--ms-muted)",
-    tint: "var(--ms-control-bg)",
-    border: "var(--ms-border)",
-    busy: false,
-  };
-}
+import {
+  buildSidecarSessionConfig,
+  computeFloatingBarHeight,
+  deriveStatusBarPresentation,
+  FLOATING_BAR_BASE_HEIGHT,
+  formatTranscriptCaption,
+  planHotkeyAbort,
+  planSidecarMessageEffects,
+  planTextSubmission,
+  planVoiceToggle,
+  reduceVoiceConnectionState,
+} from "./floatingBarLogic";
 
 export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_APP_SETTINGS);
@@ -187,19 +112,9 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
   }, [activeTaskId]);
 
   const syncConfigToSidecar = (cfg: AppSettings) => {
-    sidecarRef.current?.send({
-      type: "session_config",
-      provider: cfg.backendProvider,
-      vlmEndpoint: cfg.vlmEndpoint,
-      model: cfg.vlmModel,
-      antigravityModel: cfg.antigravityModel,
-      apiKey: cfg.vlmApiKey,
-      dpiMode: cfg.dpiMode,
-      safetyConfirmEnabled: cfg.safetyConfirmEnabled,
-      dryRun: cfg.dryRun,
-      frameStreamEnabled: cfg.sendScreenFramesToRealtime && (realtimeRef.current?.isActive ?? false),
-      frameFps: cfg.frameFps,
-    });
+    sidecarRef.current?.send(
+      buildSidecarSessionConfig(cfg, realtimeRef.current?.isActive ?? false)
+    );
   };
 
   useEffect(() => {
@@ -228,39 +143,32 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
         void window.skydiveBridge?.submitConfirmDecision(confirmId, approved);
       },
       onTranscript: (role, text) => {
-        if (text.trim()) {
-          showTransientCaption(role === "assistant" ? `AI：${text.trim()}` : `你：${text.trim()}`);
+        const caption = formatTranscriptCaption(role, text);
+        if (caption) {
+          showTransientCaption(caption);
         }
       },
       onMicLevel: (lvl) => setMicLevel(lvl),
       onConnectionState: (st, detail) => {
-        setVoiceActive(st === "connected" || st === "connecting");
-        if (st === "connecting") {
-          setVoiceNote(detail || "");
-        } else if (st === "connected") {
-          setVoiceNote("");
-          if (detail) showTransientCaption(detail, true, 4000);
-        } else if (st === "disconnected") {
-          setVoiceNote("");
+        const transition = reduceVoiceConnectionState(st, detail, settingsRef.current);
+        setVoiceActive(transition.voiceActive);
+        setVoiceNote(transition.voiceNote);
+        if (transition.clearCaption) {
           clearTransientCaption();
-        } else if (st === "error") {
-          setVoiceNote("");
-          clearTransientCaption();
-          if (detail) {
-            setSummary(detail);
-            setEngineState("error");
-          }
         }
-        if (st === "connected") {
-          setEngineState((prev) => (prev === "idle" || prev === "error" ? "listening" : prev));
-          client.send({
-            type: "session_config",
-            frameStreamEnabled: settingsRef.current.sendScreenFramesToRealtime,
-            frameFps: settingsRef.current.frameFps,
-          });
-        } else if (st === "disconnected") {
-          setEngineState((prev) => (prev === "listening" ? "idle" : prev));
-          client.send({ type: "session_config", frameStreamEnabled: false });
+        if (transition.transientCaption) {
+          showTransientCaption(
+            transition.transientCaption.text,
+            transition.transientCaption.done,
+            transition.transientCaption.durationMs
+          );
+        }
+        if (transition.summaryUpdate) {
+          setSummary(transition.summaryUpdate);
+        }
+        setEngineState(transition.nextEngineState);
+        if (transition.sidecarFrameConfig) {
+          client.send(transition.sidecarFrameConfig);
         }
       },
     });
@@ -277,46 +185,42 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
     });
 
     const unsubMsg = client.onMessage((msg: SidecarToClientMessage) => {
-      if (msg.type === "status") {
-        setEngineState(msg.state);
-        setSummary(msg.summary);
-        setActiveApp(msg.activeApp || null);
-        if (msg.taskId !== undefined) setActiveTaskId(msg.taskId || null);
-        if (isUipiBlockedMessage(msg.summary)) {
-          setUipiNotice(msg.summary);
-        }
-        if (msg.state === "acting") {
-          window.skydiveBridge?.blurFloatingBar();
-        }
-        rtManager.notifySidecarStatus(msg);
-      } else if (msg.type === "cursor_target") {
-        if (settingsRef.current.virtualCursor) {
-          window.skydiveBridge?.broadcastCursorTarget(msg);
-        }
-      } else if (msg.type === "confirm_request") {
-        rtManager.setPendingConfirm(msg.confirmId);
-        void window.skydiveBridge?.openConfirmDialog(msg);
-      } else if (msg.type === "task_event") {
-        const kind = msg.event || msg.eventType;
-        if (kind === "completed" || kind === "aborted" || kind === "failed") {
-          setActiveTaskId(null);
-        }
-        if (kind === "completed") {
-          setUipiNotice(null);
-        }
-        if (isUipiBlockedMessage(msg.message) || isUipiBlockedMessage(msg.reply)) {
-          setUipiNotice((msg.message || msg.reply || "").trim());
-        }
-        const replyText = msg.reply?.trim();
-        if (replyText) {
-          clearTransientCaption();
-          showReplyCard(replyText, 12000);
-        } else if (msg.message?.trim()) {
-          showTransientCaption(msg.message, kind === "completed");
-        }
-        rtManager.notifyTaskEvent(msg);
-      } else if (msg.type === "screen_frame") {
-        rtManager.forwardScreenFrame(msg);
+      const effects = planSidecarMessageEffects(msg, settingsRef.current.virtualCursor);
+      if (effects.engineState !== undefined) setEngineState(effects.engineState);
+      if (effects.summary !== undefined) setSummary(effects.summary);
+      if (effects.activeApp !== undefined) setActiveApp(effects.activeApp);
+      if (effects.hasTaskIdUpdate) setActiveTaskId(effects.activeTaskId ?? null);
+      if (effects.uipiAction) {
+        setUipiNotice(effects.uipiAction.kind === "set" ? effects.uipiAction.text : null);
+      }
+      if (effects.shouldBlurFloatingBar) {
+        window.skydiveBridge?.blurFloatingBar();
+      }
+      if (effects.broadcastCursorTarget) {
+        window.skydiveBridge?.broadcastCursorTarget(effects.broadcastCursorTarget);
+      }
+      if (effects.pendingConfirmId !== undefined) {
+        rtManager.setPendingConfirm(effects.pendingConfirmId);
+      }
+      if (effects.openConfirmDialog) {
+        void window.skydiveBridge?.openConfirmDialog(effects.openConfirmDialog);
+      }
+      if (effects.clearCaption) {
+        clearTransientCaption();
+      }
+      if (effects.replyCard) {
+        showReplyCard(effects.replyCard.text, effects.replyCard.durationMs);
+      } else if (effects.transientCaption) {
+        showTransientCaption(effects.transientCaption.text, effects.transientCaption.done);
+      }
+      if (effects.forwardStatusToRealtime) {
+        rtManager.notifySidecarStatus(effects.forwardStatusToRealtime);
+      }
+      if (effects.forwardTaskEventToRealtime) {
+        rtManager.notifyTaskEvent(effects.forwardTaskEventToRealtime);
+      }
+      if (effects.forwardScreenFrameToRealtime) {
+        rtManager.forwardScreenFrame(effects.forwardScreenFrameToRealtime);
       }
     });
 
@@ -351,7 +255,7 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
 
       unsubs.push(
         window.skydiveBridge.onHotkeyWake(() => {
-          if (rtManager.isActive) {
+          if (planVoiceToggle(rtManager.isActive) === "stop") {
             rtManager.stop();
           } else {
             void rtManager.start();
@@ -361,9 +265,10 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
 
       unsubs.push(
         window.skydiveBridge.onHotkeyAbort(() => {
-          rtManager.setPendingConfirm(null);
-          client.sendAbort("hotkey_emergency_stop", activeTaskIdRef.current || undefined);
-          setActiveTaskId(null);
+          const plan = planHotkeyAbort(activeTaskIdRef.current);
+          if (plan.clearPendingConfirm) rtManager.setPendingConfirm(null);
+          client.sendAbort(plan.reason, plan.taskId);
+          if (plan.clearActiveTask) setActiveTaskId(null);
         })
       );
     }
@@ -385,16 +290,15 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
 
   useLayoutEffect(() => {
     if (!replyCard && !uipiNotice) {
-      window.skydiveBridge?.resizeFloatingBar(92);
+      window.skydiveBridge?.resizeFloatingBar(FLOATING_BAR_BASE_HEIGHT);
       return;
     }
     const syncHeight = () => {
-      const replyH = replyCardRef.current ? Math.ceil(replyCardRef.current.getBoundingClientRect().height) : 0;
-      const uipiH = uipiCardRef.current ? Math.ceil(uipiCardRef.current.getBoundingClientRect().height) : 0;
-      const extraGap = replyH > 0 && uipiH > 0 ? 6 : 0;
-      const cardsH = replyH + uipiH + extraGap;
-      // 52px capsule + 10px padding + 8px gap + cardsH + 6px breathing room
-      window.skydiveBridge?.resizeFloatingBar(Math.max(92, cardsH + 76));
+      const replyH = replyCardRef.current ? replyCardRef.current.getBoundingClientRect().height : 0;
+      const uipiH = uipiCardRef.current ? uipiCardRef.current.getBoundingClientRect().height : 0;
+      window.skydiveBridge?.resizeFloatingBar(
+        computeFloatingBarHeight(Boolean(replyCard), Boolean(uipiNotice), replyH, uipiH)
+      );
     };
     syncHeight();
     if (typeof ResizeObserver !== "undefined") {
@@ -423,7 +327,7 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
   const handleToggleVoice = () => {
     const rt = realtimeRef.current;
     if (!rt) return;
-    if (rt.isActive) {
+    if (planVoiceToggle(rt.isActive) === "stop") {
       rt.stop();
     } else {
       void rt.start();
@@ -433,8 +337,9 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
 
   const handleSubmitText = (e?: React.FormEvent) => {
     e?.preventDefault();
-    const text = inputText.trim();
-    if (!text || !sidecarRef.current) return;
+    if (!sidecarRef.current) return;
+    const plan = planTextSubmission(inputText, activeTaskId, engineState);
+    if (plan.kind === "noop") return;
     setInputText("");
     dismissReplyCard();
     setUipiNotice(null);
@@ -442,13 +347,13 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
       document.activeElement.blur();
     }
     window.skydiveBridge?.blurFloatingBar();
-    if (activeTaskId && (engineState === "planning" || engineState === "acting")) {
-      sidecarRef.current.sendSteer(activeTaskId, text);
-      showTransientCaption(`纠偏：${text}`);
+    if (plan.kind === "steer") {
+      sidecarRef.current.sendSteer(plan.taskId, plan.text);
+      showTransientCaption(plan.caption);
     } else {
-      const tid = sidecarRef.current.sendUserIntent(text, "auto");
+      const tid = sidecarRef.current.sendUserIntent(plan.text, plan.mode);
       setActiveTaskId(tid);
-      showTransientCaption(`你：${text}`);
+      showTransientCaption(plan.caption);
     }
   };
 
@@ -457,20 +362,27 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
     setActiveTaskId(null);
   };
 
-  const phase = resolvePhaseDisplay(sidecarConnected, engineState, voiceActive, micLevel);
-  const hasText = inputText.trim().length > 0;
-  const isErrorOrOffline = !sidecarConnected || engineState === "error";
-  const statusLine = isErrorOrOffline
-    ? summary
-    : transientCaption?.text || (phase.busy ? summary : voiceActive ? voiceNote : "");
-  const statusDone = !isErrorOrOffline && Boolean(transientCaption?.done);
-  const showActiveApp = Boolean(
-    activeApp &&
-      phase.busy &&
-      !transientCaption &&
-      !/^(skyduplex|electron)(\.exe)?$/i.test(activeApp.trim())
-  );
-  const showStatusStrip = Boolean(statusLine) && !replyCard && !uipiNotice;
+  const {
+    phase,
+    statusLine,
+    statusDone,
+    showActiveApp,
+    showStatusStrip,
+    placeholder,
+    primaryAction,
+  } = deriveStatusBarPresentation({
+    sidecarConnected,
+    engineState,
+    voiceActive,
+    micLevel,
+    summary,
+    voiceNote,
+    activeApp,
+    inputText,
+    transientCaption,
+    replyCard,
+    uipiNotice,
+  });
 
   return (
     <div className="ms-bar-shell">
@@ -595,15 +507,11 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
             onFocus={() => setInputFocused(true)}
             onBlur={() => setInputFocused(false)}
             onChange={(e) => setInputText(e.target.value)}
-            placeholder={
-              phase.busy
-                ? "执行中：输入纠偏指令，或直接开口..."
-                : "向 SkyDuplex 提问，或直接开口说话..."
-            }
+            placeholder={placeholder}
           />
 
           {/* 主动作按钮：执行中显示红色 Stop 胶囊，有文本显示靛青渐变发送圆钮 */}
-          {phase.busy && !hasText ? (
+          {primaryAction === "stop" ? (
             <button
               type="button"
               className="ms-bar-stop no-drag"
@@ -613,7 +521,7 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
               <MSIcons.StopSquare size={9} color="#ffffff" />
               <span>停止</span>
             </button>
-          ) : hasText ? (
+          ) : primaryAction === "send" ? (
             <button
               type="submit"
               className="ms-bar-send no-drag"
