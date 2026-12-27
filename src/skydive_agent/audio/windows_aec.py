@@ -518,9 +518,11 @@ if _IS_WIN:
 
 def resample_pcm16_mono(pcm16_bytes: bytes, src_rate: int, dst_rate: int) -> bytes:
     """Linearly resample mono int16 PCM bytes when `dst_rate != src_rate`."""
-    if src_rate == dst_rate or len(pcm16_bytes) < 4:
-        return pcm16_bytes
+    if src_rate <= 0 or dst_rate <= 0:
+        raise ValueError(f"Invalid PCM sample rates: src_rate={src_rate}, dst_rate={dst_rate}")
     usable = len(pcm16_bytes) - (len(pcm16_bytes) % 2)
+    if src_rate == dst_rate or usable < 4:
+        return pcm16_bytes[:usable]
     arr = np.frombuffer(pcm16_bytes[:usable], dtype=np.int16)
     if arr.size < 2:
         return pcm16_bytes[:usable]
@@ -761,37 +763,41 @@ class WindowsSystemAecCapture:
                     keepalive.pump()
                     last_keepalive_pump = now
 
-                while not self._stop_ev.is_set():
-                    mb.length = 0
-                    odb = _DMO_OUTPUT_DATA_BUFFER(mb.ptr, 0, 0, 0)
-                    status = wintypes.DWORD(0)
-                    hr = proc_out(dmo, 0, 1, ctypes.byref(odb), ctypes.byref(status))
-                    if hr < 0:
-                        need_reinit = True
-                        break
-                    if mb.length > 0:
-                        got_any = True
-                        last_data_at = time.monotonic()
-                        pending.extend(mb.read_bytes())
-                        while len(pending) >= chunk_bytes:
-                            raw = bytes(pending[:chunk_bytes])
-                            del pending[:chunk_bytes]
-                            out_bytes = (
-                                resample_pcm16_mono(raw, self.NATIVE_RATE, target_sr)
-                                if target_sr != self.NATIVE_RATE
-                                else raw
-                            )
-                            if not got_first_chunk:
-                                got_first_chunk = True
-                                self._ready_ev.set()
-                            cb = self._on_chunk
-                            if cb is not None:
-                                try:
-                                    cb(out_bytes)
-                                except Exception:
-                                    pass
-                    if not (odb.dwStatus & _DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE):
-                        break
+                if dmo is None or not getattr(dmo, "value", None):
+                    # 设备重连失败后 DMO 仍为空，跳过 ProcessOutput 防止空指针解引用并继续重试
+                    need_reinit = True
+                else:
+                    while not self._stop_ev.is_set():
+                        mb.length = 0
+                        odb = _DMO_OUTPUT_DATA_BUFFER(mb.ptr, 0, 0, 0)
+                        status = wintypes.DWORD(0)
+                        hr = proc_out(dmo, 0, 1, ctypes.byref(odb), ctypes.byref(status))
+                        if hr < 0:
+                            need_reinit = True
+                            break
+                        if mb.length > 0:
+                            got_any = True
+                            last_data_at = time.monotonic()
+                            pending.extend(mb.read_bytes())
+                            while len(pending) >= chunk_bytes:
+                                raw = bytes(pending[:chunk_bytes])
+                                del pending[:chunk_bytes]
+                                out_bytes = (
+                                    resample_pcm16_mono(raw, self.NATIVE_RATE, target_sr)
+                                    if target_sr != self.NATIVE_RATE
+                                    else raw
+                                )
+                                if not got_first_chunk:
+                                    got_first_chunk = True
+                                    self._ready_ev.set()
+                                cb = self._on_chunk
+                                if cb is not None:
+                                    try:
+                                        cb(out_bytes)
+                                    except Exception:
+                                        pass
+                        if not (odb.dwStatus & _DMO_OUTPUT_DATA_BUFFERF_INCOMPLETE):
+                            break
 
                 now = time.monotonic()
                 # Fail fast during startup if no real audio frames arrive so caller can fall back cleanly.
@@ -819,8 +825,7 @@ class WindowsSystemAecCapture:
                     dmo = None
                     keepalive.close()
                     pending.clear()
-                    time.sleep(0.15)
-                    if self._stop_ev.is_set():
+                    if self._stop_ev.wait(0.15):
                         break
                     try:
                         keepalive.start()
@@ -839,7 +844,7 @@ class WindowsSystemAecCapture:
                         last_dev_poll = last_data_at
                         last_keepalive_pump = last_data_at
                     except Exception:
-                        time.sleep(0.4)
+                        self._stop_ev.wait(0.4)
                     continue
 
                 if not got_any:
