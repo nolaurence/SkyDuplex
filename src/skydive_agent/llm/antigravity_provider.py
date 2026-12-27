@@ -271,7 +271,7 @@ class AgyAcpManager:
                 "initialize",
                 {
                     "protocolVersion": 1,
-                    "clientInfo": {"name": "SkyDuplex", "version": "0.0.1"},
+                    "clientInfo": {"name": "SkyDuplex", "version": "0.0.2"},
                     "clientCapabilities": {},
                 },
                 timeout_s=12.0,
@@ -411,7 +411,7 @@ class AgyAcpManager:
         rid = msg.get("id")
         method = str(msg.get("method") or "")
         if method == "session/request_permission":
-            # MiniSkydive's Python Sidecar owns OS execution; ACP only reasons/outputs action lines.
+            # SkyDuplex's Python Sidecar owns OS execution; ACP only reasons/outputs action lines.
             await self._send_raw(
                 {
                     "jsonrpc": "2.0",
@@ -424,7 +424,7 @@ class AgyAcpManager:
             {
                 "jsonrpc": "2.0",
                 "id": rid,
-                "error": {"code": -32601, "message": f"Method not supported by MiniSkydive client: {method}"},
+                "error": {"code": -32601, "message": f"Method not supported by SkyDuplex client: {method}"},
             }
         )
 

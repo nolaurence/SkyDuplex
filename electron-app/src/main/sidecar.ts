@@ -96,7 +96,7 @@ export class SidecarManager {
   }
 
   private resolvePythonExecutable(): { executable: string; bundled: boolean } {
-    const envPython = process.env.MINISKYDIVE_PYTHON || process.env.SKYDIVE_PYTHON;
+    const envPython = process.env.SKYDUPLEX_PYTHON || process.env.SKYDIVE_PYTHON;
     if (envPython && fs.existsSync(envPython)) {
       return { executable: envPython, bundled: false };
     }

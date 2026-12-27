@@ -271,7 +271,7 @@ def _post_json_stdlib(url: str, body: dict[str, Any], timeout_s: float = 120.0) 
         headers={
             "Content-Type": "application/json",
             "Connection": "close",
-            "User-Agent": "MiniSkydive/0.3",
+            "User-Agent": "SkyDuplex/0.0.2",
         },
     )
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))

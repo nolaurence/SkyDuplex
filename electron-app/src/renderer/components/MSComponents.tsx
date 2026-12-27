@@ -1,5 +1,5 @@
 /**
- * MiniSkydive 原生风格组件库（复刻 macOS SwiftUI / Windows MSDesign 视觉规范）
+ * SkyDuplex 原生风格组件库（复刻 macOS SwiftUI / Windows MSDesign 视觉规范）
  * 无 Fluent 2 依赖，轻量跨平台自适应暗色/亮色材质。
  */
 import React from "react";
@@ -116,7 +116,7 @@ export const MSIcons = {
   ),
 };
 
-/** 复刻原版 MiniSkydive Glacier StatusOrb */
+/** 复刻原版 SkyDuplex Glacier StatusOrb */
 export function MSStatusOrb({
   size = 22,
   done = false,

@@ -7,8 +7,16 @@ import {
   type AppSettings,
   type ConfirmRequestMessage,
   type MacOSPermissionsSnapshot,
+  type RelaunchAsAdminResult,
+  type WindowsElevationStatus,
 } from "../shared/protocol";
+import {
+  buildWindowsElevationPlan,
+  detectWindowsElevation,
+  launchElevatedWindowsProcess,
+} from "./elevation";
 import { registerGlobalHotkeys, unregisterGlobalHotkeys } from "./hotkeys";
+import { loadSettingsFromDir, persistSettingsToDir } from "./settingsStore";
 import { SidecarManager } from "./sidecar";
 import { setupTray } from "./tray";
 import { resolvePreloadPath, WindowManager } from "./windows";
@@ -61,40 +69,12 @@ app.setName("SkyDuplex");
 // Enable browser-wide AudioService AEC as defense-in-depth for macOS/Linux and fallback capture
 app.commandLine.appendSwitch("enable-features", "ChromeWideEchoCancellation");
 
-function settingsFilePath(): string {
-  return path.join(app.getPath("userData"), "settings.json");
-}
-
 function loadSettings(): AppSettings {
-  try {
-    const fp = settingsFilePath();
-    if (!fs.existsSync(fp)) {
-      // 从旧版 MiniSkydive 配置目录自动迁移已保存的 API Key 与配置
-      const legacyFp = path.join(path.dirname(app.getPath("userData")), "MiniSkydive", "settings.json");
-      if (fs.existsSync(legacyFp)) {
-        fs.mkdirSync(path.dirname(fp), { recursive: true });
-        fs.copyFileSync(legacyFp, fp);
-      }
-    }
-    if (fs.existsSync(fp)) {
-      const parsed = JSON.parse(fs.readFileSync(fp, "utf-8")) as Partial<AppSettings>;
-      const merged = { ...DEFAULT_APP_SETTINGS, ...parsed };
-      // 自动迁移旧版失效的 `/backend` 地址到 Sidecar 本地全双工桥接 `/v1/local-omni/ws`
-      if (merged.localOmniEndpoint && /127\.0\.0\.1:8795\/backend\/?$/i.test(merged.localOmniEndpoint.trim())) {
-        merged.localOmniEndpoint = DEFAULT_APP_SETTINGS.localOmniEndpoint;
-      }
-      return merged;
-    }
-  } catch {
-    // ignore corrupt settings
-  }
-  return { ...DEFAULT_APP_SETTINGS };
+  return loadSettingsFromDir(app.getPath("userData"));
 }
 
 function persistSettings(settings: AppSettings): void {
-  const fp = settingsFilePath();
-  fs.mkdirSync(path.dirname(fp), { recursive: true });
-  fs.writeFileSync(fp, JSON.stringify(settings, null, 2), "utf-8");
+  persistSettingsToDir(app.getPath("userData"), settings);
 }
 
 let currentSettings: AppSettings = DEFAULT_APP_SETTINGS;
@@ -103,6 +83,54 @@ let sidecar: SidecarManager | null = null;
 let windows: WindowManager | null = null;
 let tray: Tray | null = null;
 let staticServer: http.Server | null = null;
+let cachedElevationStatus: WindowsElevationStatus | null = null;
+let relaunchAsAdminInProgress = false;
+
+function getWindowsElevation(): WindowsElevationStatus {
+  if (!cachedElevationStatus) {
+    cachedElevationStatus = detectWindowsElevation();
+  }
+  return cachedElevationStatus;
+}
+
+async function performRelaunchAsAdmin(): Promise<RelaunchAsAdminResult> {
+  if (process.platform !== "win32") {
+    return { ok: false, error: "仅 Windows 平台支持以管理员身份重启" };
+  }
+  if (relaunchAsAdminInProgress) {
+    return { ok: false, error: "正在等待管理员权限确认..." };
+  }
+  relaunchAsAdminInProgress = true;
+  try {
+    // 先优雅停止当前非管理员 Sidecar，避免新管理员实例误复用旧非提权 Sidecar 端口
+    if (sidecar) {
+      await sidecar.stop();
+    }
+    // 释放单实例锁，确保新拉起的管理员实例可立即获取单实例锁
+    app.releaseSingleInstanceLock();
+
+    const plan = buildWindowsElevationPlan({
+      isPackaged: app.isPackaged,
+      execPath: process.execPath,
+      argv: process.argv,
+      cwd: app.isPackaged ? path.dirname(process.execPath) : process.cwd(),
+    });
+    const res = await launchElevatedWindowsProcess(plan);
+    if (res.ok) {
+      setImmediate(() => app.quit());
+      return res;
+    }
+
+    // 用户取消 UAC 或拉起失败时恢复单实例锁与 Sidecar
+    app.requestSingleInstanceLock();
+    if (sidecar) {
+      void sidecar.start();
+    }
+    return res;
+  } finally {
+    relaunchAsAdminInProgress = false;
+  }
+}
 
 const gotLock = app.requestSingleInstanceLock();
 if (!gotLock) {
@@ -229,6 +257,8 @@ if (!gotLock) {
         return readMacOSPermissions();
       }
     );
+    ipcMain.handle("permissions:get-windows-elevation", () => getWindowsElevation());
+    ipcMain.handle("app:relaunch-as-admin", () => performRelaunchAsAdmin());
     ipcMain.handle("app:relaunch", () => {
       app.relaunch();
       app.quit();
@@ -335,11 +365,15 @@ if (!gotLock) {
 
     registerHotkeys();
 
+    const winElevation = getWindowsElevation();
     tray = setupTray({
       onToggleBar: () => windows?.toggleFloatingBar(),
       onOpenSettings: () => windows?.openSettings(),
       onEmergencyAbort: () => windows?.broadcast("hotkey:abort", null),
       onRestartSidecar: () => void sidecar?.restart(),
+      ...(winElevation.isWindows && !winElevation.isElevated
+        ? { onRelaunchAsAdmin: () => void performRelaunchAsAdmin() }
+        : {}),
       onQuit: () => app.quit(),
     });
 

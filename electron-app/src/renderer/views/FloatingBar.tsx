@@ -1,6 +1,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import {
   DEFAULT_APP_SETTINGS,
+  isUipiBlockedMessage,
   type AppSettings,
   type EngineState,
   type SidecarToClientMessage,
@@ -108,6 +109,8 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
   const [voiceNote, setVoiceNote] = useState("");
   const [transientCaption, setTransientCaption] = useState<{ text: string; done: boolean } | null>(null);
   const [replyCard, setReplyCard] = useState<string | null>(null);
+  const [uipiNotice, setUipiNotice] = useState<string | null>(null);
+  const [elevating, setElevating] = useState(false);
   const [micLevel, setMicLevel] = useState(0);
 
   const sidecarRef = useRef<SidecarClient | null>(null);
@@ -117,6 +120,7 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
   const captionTimerRef = useRef<number | null>(null);
   const replyTimerRef = useRef<number | null>(null);
   const replyCardRef = useRef<HTMLDivElement | null>(null);
+  const uipiCardRef = useRef<HTMLDivElement | null>(null);
 
   const dismissReplyCard = () => {
     if (replyTimerRef.current !== null) {
@@ -206,6 +210,7 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
       onDispatchIntent: (intent, mode) => {
         window.skydiveBridge?.blurFloatingBar();
         dismissReplyCard();
+        setUipiNotice(null);
         const tid = client.sendUserIntent(intent, mode);
         setActiveTaskId(tid);
         showTransientCaption(`你：${intent}`);
@@ -277,6 +282,9 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
         setSummary(msg.summary);
         setActiveApp(msg.activeApp || null);
         if (msg.taskId !== undefined) setActiveTaskId(msg.taskId || null);
+        if (isUipiBlockedMessage(msg.summary)) {
+          setUipiNotice(msg.summary);
+        }
         if (msg.state === "acting") {
           window.skydiveBridge?.blurFloatingBar();
         }
@@ -292,6 +300,12 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
         const kind = msg.event || msg.eventType;
         if (kind === "completed" || kind === "aborted" || kind === "failed") {
           setActiveTaskId(null);
+        }
+        if (kind === "completed") {
+          setUipiNotice(null);
+        }
+        if (isUipiBlockedMessage(msg.message) || isUipiBlockedMessage(msg.reply)) {
+          setUipiNotice((msg.message || msg.reply || "").trim());
         }
         const replyText = msg.reply?.trim();
         if (replyText) {
@@ -370,23 +384,41 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
   }, []);
 
   useLayoutEffect(() => {
-    if (!replyCard) {
+    if (!replyCard && !uipiNotice) {
       window.skydiveBridge?.resizeFloatingBar(92);
       return;
     }
-    const el = replyCardRef.current;
     const syncHeight = () => {
-      const cardH = el ? Math.ceil(el.getBoundingClientRect().height) : 72;
-      // 52px capsule + 10px padding + 8px gap + cardH + 6px breathing room
-      window.skydiveBridge?.resizeFloatingBar(Math.max(92, cardH + 76));
+      const replyH = replyCardRef.current ? Math.ceil(replyCardRef.current.getBoundingClientRect().height) : 0;
+      const uipiH = uipiCardRef.current ? Math.ceil(uipiCardRef.current.getBoundingClientRect().height) : 0;
+      const extraGap = replyH > 0 && uipiH > 0 ? 6 : 0;
+      const cardsH = replyH + uipiH + extraGap;
+      // 52px capsule + 10px padding + 8px gap + cardsH + 6px breathing room
+      window.skydiveBridge?.resizeFloatingBar(Math.max(92, cardsH + 76));
     };
     syncHeight();
-    if (el && typeof ResizeObserver !== "undefined") {
+    if (typeof ResizeObserver !== "undefined") {
       const ro = new ResizeObserver(syncHeight);
-      ro.observe(el);
+      if (replyCardRef.current) ro.observe(replyCardRef.current);
+      if (uipiCardRef.current) ro.observe(uipiCardRef.current);
       return () => ro.disconnect();
     }
-  }, [replyCard]);
+  }, [replyCard, uipiNotice]);
+
+  const handleRelaunchAsAdmin = async () => {
+    if (elevating || !window.skydiveBridge?.relaunchAsAdmin) return;
+    setElevating(true);
+    try {
+      const res = await window.skydiveBridge.relaunchAsAdmin();
+      if (!res.ok) {
+        showTransientCaption(res.error || "管理员提权未完成", false, 5000);
+      }
+    } catch (err) {
+      showTransientCaption(`提权重启失败：${err instanceof Error ? err.message : String(err)}`, false, 5000);
+    } finally {
+      setElevating(false);
+    }
+  };
 
   const handleToggleVoice = () => {
     const rt = realtimeRef.current;
@@ -405,6 +437,7 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
     if (!text || !sidecarRef.current) return;
     setInputText("");
     dismissReplyCard();
+    setUipiNotice(null);
     if (document.activeElement instanceof HTMLElement) {
       document.activeElement.blur();
     }
@@ -435,13 +468,47 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
     activeApp &&
       phase.busy &&
       !transientCaption &&
-      !/^(skyduplex|miniskydive|electron)(\.exe)?$/i.test(activeApp.trim())
+      !/^(skyduplex|electron)(\.exe)?$/i.test(activeApp.trim())
   );
-  const showStatusStrip = Boolean(statusLine) && !replyCard;
+  const showStatusStrip = Boolean(statusLine) && !replyCard && !uipiNotice;
 
   return (
     <div className="ms-bar-shell">
-      {/* MiniSkydive 风格悬浮回答卡片（完整多行展示后台 VLM 的 say 结果，可复制/手动关闭） */}
+      {/* Windows UIPI 拦截一键管理员重启提示条 */}
+      {uipiNotice && (
+        <div ref={uipiCardRef} className="ms-uipi-card no-drag">
+          <div className="ms-uipi-info">
+            <span className="ms-uipi-title">
+              <MSIcons.Shield size={13} color="var(--ms-amber)" />
+              <span>目标窗口为管理员权限，输入被 Windows UIPI 拦截</span>
+            </span>
+            <span className="ms-uipi-detail" title={uipiNotice}>
+              {uipiNotice}
+            </span>
+          </div>
+          <div className="ms-uipi-actions">
+            <button
+              type="button"
+              className="ms-uipi-btn"
+              disabled={elevating}
+              onClick={() => void handleRelaunchAsAdmin()}
+              title="通过 Windows UAC 以管理员身份重启 SkyDuplex"
+            >
+              {elevating ? "正在提权重启..." : "以管理员身份重启"}
+            </button>
+            <button
+              type="button"
+              className="ms-reply-close"
+              onClick={() => setUipiNotice(null)}
+              title="忽略提示"
+            >
+              ×
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* SkyDuplex 风格悬浮回答卡片（完整多行展示后台 VLM 的 say 结果，可复制/手动关闭） */}
       {replyCard && (
         <div
           ref={replyCardRef}
@@ -486,7 +553,7 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
         </div>
       )}
 
-      {/* 主 52px MiniSkydive 毛玻璃胶囊（靛蓝→青色渐变边框） */}
+      {/* 主 52px SkyDuplex 毛玻璃胶囊（靛蓝→青色渐变边框） */}
       <div className={`ms-capsule-wrap drag-region ${voiceActive || inputFocused || phase.busy ? "is-active" : ""}`}>
         <form onSubmit={handleSubmitText} className="ms-capsule-inner">
           {/* 左侧：全双工语音开关状态胶囊（声波动画 + 阶段标签） */}

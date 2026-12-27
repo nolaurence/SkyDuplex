@@ -318,7 +318,7 @@ def make_vad(cfg: VADConfig | None = None) -> StreamingVAD:
             # A missing `silero-vad` package / model file must not stop the brain from starting
             # (it used to crash every fresh Windows/Linux source install, whose config says "silero").
             print(
-                f"[MiniSkydive] WARNING: Silero VAD unavailable ({exc}); using the built-in energy VAD instead. "
+                f"[SkyDuplex] WARNING: Silero VAD unavailable ({exc}); using the built-in energy VAD instead. "
                 "Voice detection is less robust to background noise. To restore Silero run: "
                 "pip install --no-deps silero-vad",
                 file=sys.stderr,

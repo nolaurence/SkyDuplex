@@ -82,7 +82,7 @@ def main(argv: list[str] | None = None) -> None:
         from pathlib import Path
 
         print(
-            f"[MiniSkydive] Booting local runtime (pid={os.getpid()}, python={sys.version.split()[0]}, platform={sys.platform})...",
+            f"[SkyDuplex] Booting local runtime (pid={os.getpid()}, python={sys.version.split()[0]}, platform={sys.platform})...",
             flush=True,
         )
         import uvicorn
@@ -120,7 +120,7 @@ def main(argv: list[str] | None = None) -> None:
                 import onnxruntime as _ort  # noqa: F401
             except Exception as exc:
                 print(
-                    f"[MiniSkydive] Warning: onnxruntime unavailable ({exc}); falling back to built-in EnergyVAD.",
+                    f"[SkyDuplex] Warning: onnxruntime unavailable ({exc}); falling back to built-in EnergyVAD.",
                     flush=True,
                 )
                 cfg.vad.backend = "energy"
@@ -129,12 +129,12 @@ def main(argv: list[str] | None = None) -> None:
 
         if not is_loopback_host(cfg.server.host):
             print(
-                f"[MiniSkydive] WARNING: listening on {cfg.server.host}, not on 127.0.0.1. The API has no login: "
+                f"[SkyDuplex] WARNING: listening on {cfg.server.host}, not on 127.0.0.1. The API has no login: "
                 "every device that can reach this port can change the model settings and control this computer. "
                 "Use --host 127.0.0.1 unless you trust the whole network.",
                 flush=True,
             )
-        print(f"[MiniSkydive] Starting HTTP/WS server on http://{cfg.server.host}:{cfg.server.port} ...", flush=True)
+        print(f"[SkyDuplex] Starting HTTP/WS server on http://{cfg.server.host}:{cfg.server.port} ...", flush=True)
         uvicorn.run(app, host=cfg.server.host, port=cfg.server.port)
         return
 

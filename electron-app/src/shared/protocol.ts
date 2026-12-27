@@ -1,5 +1,5 @@
 /**
- * MiniSkydive Electron <-> Python Sidecar 共享类型与协议定义
+ * SkyDuplex Electron <-> Python Sidecar 共享类型与协议定义
  */
 
 export type EngineState =
@@ -321,6 +321,35 @@ export interface MacOSPermissionsSnapshot {
   accessibility: boolean;
 }
 
+export interface WindowsElevationStatus {
+  platform: string;
+  isWindows: boolean;
+  isElevated: boolean;
+}
+
+export interface RelaunchAsAdminResult {
+  ok: boolean;
+  cancelled?: boolean;
+  error?: string;
+}
+
+const UIPI_PATTERNS: RegExp[] = [
+  /windows\s+uipi\s+blocked/i,
+  /\buipi\b/i,
+  /restart\s+as\s+admin/i,
+  /sendinput\s+returned\s+0/i,
+  /elevated\s+as\s+administrator/i,
+  /以管理员身份重启/,
+];
+
+/** 判断来自 Python Sidecar 的状态或任务错误是否为 Windows UIPI 提权拦截 */
+export function isUipiBlockedMessage(text?: string | null): boolean {
+  if (!text || typeof text !== "string") return false;
+  const trimmed = text.trim();
+  if (!trimmed) return false;
+  return UIPI_PATTERNS.some((re) => re.test(trimmed));
+}
+
 export interface SidecarDevicePermissions {
   configured_target?: string;
   resolved_target?: string;
@@ -345,6 +374,8 @@ export interface ElectronBridgeAPI {
   onSidecarStatus: (cb: (status: SidecarHealth) => void) => () => void;
   getMacOSPermissions: () => Promise<MacOSPermissionsSnapshot>;
   requestMacOSPermission: (kind: "microphone" | "screen" | "accessibility") => Promise<MacOSPermissionsSnapshot>;
+  getWindowsElevationStatus: () => Promise<WindowsElevationStatus>;
+  relaunchAsAdmin: () => Promise<RelaunchAsAdminResult>;
   relaunchApp: () => Promise<void>;
   openSettingsWindow: () => Promise<void>;
   blurFloatingBar: () => void;

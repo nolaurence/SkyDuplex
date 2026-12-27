@@ -43,7 +43,7 @@ export class WindowManager {
     };
   }
 
-  /** MiniSkydive 风格底部居中透明毛玻璃胶囊悬浮条（跨平台一致，无方形窗口边框） */
+  /** SkyDuplex 风格底部居中透明毛玻璃胶囊悬浮条（跨平台一致，无方形窗口边框） */
   createFloatingBar(): BrowserWindow {
     if (this.barWindow && !this.barWindow.isDestroyed()) {
       this.barWindow.show();
@@ -165,7 +165,7 @@ export class WindowManager {
     return win;
   }
 
-  /** MiniSkydive 风格侧边栏分栏设置窗口 */
+  /** SkyDuplex 风格侧边栏分栏设置窗口 */
   openSettings(): BrowserWindow {
     if (this.settingsWindow && !this.settingsWindow.isDestroyed()) {
       this.settingsWindow.show();
@@ -206,7 +206,7 @@ export class WindowManager {
     return win;
   }
 
-  /** 高危操作置顶确认弹窗（MiniSkydive 样式） */
+  /** 高危操作置顶确认弹窗（SkyDuplex 样式） */
   openConfirmDialog(payload: unknown): BrowserWindow {
     if (this.confirmWindow && !this.confirmWindow.isDestroyed()) {
       this.confirmWindow.webContents.send("confirm:payload", payload);

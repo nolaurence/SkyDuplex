@@ -60,7 +60,7 @@ export function CursorOverlay({ isDark }: { isDark: boolean }) {
 
   return (
     <div style={{ position: "fixed", inset: 0, pointerEvents: "none", overflow: "hidden" }}>
-      {/* 点击/滚动靛青波纹反馈（复刻 MiniSkydive MSDesign） */}
+      {/* 点击/滚动靛青波纹反馈（SkyDuplex MSDesign） */}
       {ripples.map((r) => (
         <div
           key={r.id}
@@ -78,7 +78,7 @@ export function CursorOverlay({ isDark }: { isDark: boolean }) {
         />
       ))}
 
-      {/* 平滑滑行 MiniSkydive 虚拟 AI 光标（靛蓝指针 + AI 胶囊标签） */}
+      {/* 平滑滑行 SkyDuplex 虚拟 AI 光标（靛蓝指针 + AI 胶囊标签） */}
       {cursor && visible && (
         <div
           style={{

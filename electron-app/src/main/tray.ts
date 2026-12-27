@@ -7,6 +7,7 @@ export interface TrayActions {
   onOpenSettings: () => void;
   onEmergencyAbort: () => void;
   onRestartSidecar: () => void;
+  onRelaunchAsAdmin?: () => void;
   onQuit: () => void;
 }
 
@@ -91,6 +92,9 @@ export function setupTray(actions: TrayActions): Tray {
     { type: "separator" },
     { label: "立即急停当前任务 (Ctrl+Shift+Esc)", click: actions.onEmergencyAbort },
     { label: "重启 Python 引擎 (Sidecar)", click: actions.onRestartSidecar },
+    ...(actions.onRelaunchAsAdmin
+      ? [{ label: "以管理员身份重启 (Windows UIPI)", click: actions.onRelaunchAsAdmin }]
+      : []),
     { type: "separator" },
     { label: "退出 SkyDuplex", click: actions.onQuit },
   ]);

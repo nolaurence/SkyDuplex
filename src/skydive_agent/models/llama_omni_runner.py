@@ -152,7 +152,7 @@ def download_with_mirror_fallback(
                 dest.unlink(missing_ok=True)
                 existing_bytes = 0
 
-        headers = {"User-Agent": "MiniSkydive/0.3"}
+        headers = {"User-Agent": "SkyDuplex/0.0.2"}
         if existing_bytes > 0:
             headers["Range"] = f"bytes={existing_bytes}-"
 
@@ -737,7 +737,7 @@ class LlamaOmniRuntimeManager:
     @staticmethod
     def _resolve_llama_cpp_win_assets(backend: str) -> tuple[str, list[tuple[str, str]]]:
         """Resolve Windows x64 CUDA or Vulkan prebuilt zip URLs from official `ggml-org/llama.cpp`."""
-        with httpx.Client(timeout=20.0, follow_redirects=True, headers={"User-Agent": "MiniSkydive/0.3"}) as client:
+        with httpx.Client(timeout=20.0, follow_redirects=True, headers={"User-Agent": "SkyDuplex/0.0.2"}) as client:
             resp = client.get(LLAMA_CPP_RELEASES_API)
             resp.raise_for_status()
             releases = resp.json()
@@ -788,7 +788,7 @@ class LlamaOmniRuntimeManager:
     @staticmethod
     def _resolve_omni_win_asset() -> tuple[str, str, str]:
         """Resolve latest `tc-mb/llama.cpp-omni` Windows x64 package (`Comni-Setup-win64.exe` or zip)."""
-        with httpx.Client(timeout=20.0, follow_redirects=True, headers={"User-Agent": "MiniSkydive/0.3"}) as client:
+        with httpx.Client(timeout=20.0, follow_redirects=True, headers={"User-Agent": "SkyDuplex/0.0.2"}) as client:
             resp = client.get(OMNI_RELEASES_API)
             resp.raise_for_status()
             rel = resp.json()

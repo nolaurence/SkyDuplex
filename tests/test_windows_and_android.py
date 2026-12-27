@@ -251,7 +251,7 @@ def test_web_console_and_session_android_phone_e2e(tmp_path, monkeypatch):
     with TestClient(app) as client:
         # 1. Verify `/console` & `/phone` HTML UI and `/v1/device` target switching
         assert client.get("/console").status_code == 200
-        assert "MiniSkydive Console" in client.get("/phone").text
+        assert "SkyDuplex Console" in client.get("/phone").text
 
         r_set = client.post("/v1/device", json={"device_target": "phone", "adb_serial": "emu-phone"})
         assert r_set.status_code == 200
@@ -1272,6 +1272,7 @@ def test_windows_uipi_integrity_precheck_and_admin_relaunch(monkeypatch: Any) ->
     res_blocked = asyncio.run(ex.execute(parse_action_line("click 640 527 left"), frame))  # type: ignore[arg-type]
     assert res_blocked.ok is False
     assert res_blocked.error and "Windows UIPI blocked" in res_blocked.error
+    assert "SkyDuplex" in res_blocked.error and "MiniSkydive" not in res_blocked.error
     assert "QQGame.exe" in res_blocked.error and "12288" in res_blocked.error
     assert len(fake.sent_inputs) == 0, "SendInput must NOT be called when UIPI pre-check blocks!"
 

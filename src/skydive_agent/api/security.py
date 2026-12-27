@@ -204,7 +204,7 @@ class LocalOriginGuard:
         body = json.dumps(
             {
                 "error": "forbidden",
-                "detail": f"Blocked by MiniSkydive local API guard: {reason}. "
+                "detail": f"Blocked by SkyDuplex local API guard: {reason}. "
                 "Native clients are unaffected; to allow a trusted web page add its origin to "
                 "[server] allowed_origins or SKYDIVE_ALLOWED_ORIGINS.",
             }
@@ -224,7 +224,7 @@ class LocalOriginGuard:
         self._logged += 1
         kind = "WS" if scope["type"] == "websocket" else scope.get("method", "?")
         tail = " (further blocked requests are not logged)" if self._logged == _MAX_LOGGED else ""
-        print(f"[MiniSkydive] Security: blocked {kind} {scope.get('path', '')}: {reason}{tail}", flush=True)
+        print(f"[SkyDuplex] Security: blocked {kind} {scope.get('path', '')}: {reason}{tail}", flush=True)
 
 
 def is_loopback_host(host: str) -> bool:
