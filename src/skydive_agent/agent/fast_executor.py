@@ -159,6 +159,90 @@ async def stream_and_execute_fast_step(
                 )
                 step_results.append(res)
                 continue
+            if cmd.verb == "ops_group" and getattr(rt.cfg.agent, "ops_group_enabled", True):
+                raw_steps = cmd.args.get("steps") or []
+                max_grp = max(1, min(16, int(getattr(rt.cfg.agent, "ops_group_max_steps", 16))))
+                receipts: list[dict[str, Any]] = []
+                for sub_idx, raw_sub in enumerate(raw_steps[:max_grp]):
+                    if rt._cancel_event.is_set():
+                        break
+                    if not isinstance(raw_sub, dict) or not isinstance(raw_sub.get("verb"), str):
+                        continue
+                    sub_cmd = ActionCommand(
+                        verb=str(raw_sub["verb"]).strip().lower(),
+                        args=dict(raw_sub.get("args") or {}),
+                        raw=str(raw_sub.get("raw") or raw_sub["verb"]),
+                    )
+                    resolved_sub, sub_ref_err = rt._resolve_element_refs(sub_cmd)
+                    if sub_ref_err is not None or resolved_sub is None:
+                        await rt._emit(
+                            "action.emit",
+                            step=step,
+                            group_index=sub_idx,
+                            raw=sub_cmd.raw,
+                            verb=sub_cmd.verb,
+                            args=sub_cmd.args,
+                        )
+                        sub_res = ActionResult(
+                            command=sub_cmd,
+                            ok=False,
+                            error=sub_ref_err or "STALE_REF",
+                            elapsed_ms=0.0,
+                        )
+                        step_results.append(sub_res)
+                        receipts.append(
+                            {
+                                "index": sub_idx,
+                                "raw": sub_cmd.raw,
+                                "ok": False,
+                                "elapsed_ms": 0.0,
+                                "error": sub_res.error,
+                            }
+                        )
+                        await rt._emit("action.result", step=step, group_index=sub_idx, **sub_res.to_dict())
+                        break
+                    sub_cmd = resolved_sub
+                    await rt._emit(
+                        "action.emit",
+                        step=step,
+                        group_index=sub_idx,
+                        raw=sub_cmd.raw,
+                        verb=sub_cmd.verb,
+                        args=sub_cmd.args,
+                    )
+                    if sub_cmd.verb == "wait":
+                        t_w0 = time.perf_counter()
+                        w_ms = max(20, min(int(sub_cmd.args.get("ms", 150)), 2000))
+                        await asyncio.sleep(w_ms / 1000.0)
+                        sub_res = ActionResult(
+                            command=sub_cmd,
+                            ok=True,
+                            elapsed_ms=(time.perf_counter() - t_w0) * 1000.0,
+                        )
+                    else:
+                        sub_res = await rt.executor.execute(sub_cmd, rt._latest_frame)
+                    step_results.append(sub_res)
+                    receipts.append(
+                        {
+                            "index": sub_idx,
+                            "raw": sub_cmd.raw,
+                            "ok": sub_res.ok,
+                            "elapsed_ms": round(sub_res.elapsed_ms, 1),
+                            "error": sub_res.error,
+                        }
+                    )
+                    await rt._emit("action.result", step=step, group_index=sub_idx, **sub_res.to_dict())
+                    if sub_cmd.verb == "say" and str(sub_cmd.args.get("text", "")).strip():
+                        await rt._emit(
+                            "assistant.reply",
+                            step=step,
+                            source="fast",
+                            text=str(sub_cmd.args["text"]).strip(),
+                        )
+                    if not sub_res.ok:
+                        break
+                await rt._emit("ops_group.receipt", step=step, count=len(receipts), receipts=receipts)
+                continue
             resolved_cmd, ref_err = rt._resolve_element_refs(cmd)
             if ref_err is not None or resolved_cmd is None:
                 await rt._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)

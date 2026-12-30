@@ -122,11 +122,11 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
     sidecarRef.current = client;
 
     const rtManager = new RealtimeVoiceManager(DEFAULT_APP_SETTINGS, {
-      onDispatchIntent: (intent, mode) => {
+      onDispatchIntent: (intent, mode, extra) => {
         window.skydiveBridge?.blurFloatingBar();
         dismissReplyCard();
         setUipiNotice(null);
-        const tid = client.sendUserIntent(intent, mode);
+        const tid = client.sendUserIntent(intent, mode, undefined, extra);
         setActiveTaskId(tid);
         showTransientCaption(`你：${intent}`);
         return tid;
@@ -138,9 +138,24 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
       onAbortTask: (reason) => {
         client.sendAbort(reason, activeTaskIdRef.current || undefined);
       },
-      onConfirmDecision: (confirmId, approved) => {
-        client.sendConfirmResponse(confirmId, approved);
-        void window.skydiveBridge?.submitConfirmDecision(confirmId, approved);
+      onConfirmDecision: (confirmId, approved, decision) => {
+        client.sendConfirmResponse(confirmId, approved, decision);
+        void window.skydiveBridge?.submitConfirmDecision(confirmId, approved, decision);
+      },
+      onTelemetry: (report) => {
+        client.sendTelemetryReport(report);
+      },
+      onPrewarmPlanner: () => {
+        client.sendPrewarm();
+      },
+      onSpeechPreferenceChange: (prefMode) => {
+        const note =
+          prefMode === "quiet"
+            ? "语音播报已静音（说「恢复默认」取消）"
+            : prefMode === "announce_on_finish"
+              ? "已切换为仅任务完成时播报"
+              : "已恢复默认语音播报";
+        showTransientCaption(note, true, 3200);
       },
       onTranscript: (role, text) => {
         const caption = formatTranscriptCaption(role, text);
@@ -247,9 +262,9 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
       );
 
       unsubs.push(
-        window.skydiveBridge.onConfirmDecision(({ confirmId, approved }) => {
+        window.skydiveBridge.onConfirmDecision(({ confirmId, approved, decision }) => {
           rtManager.setPendingConfirm(null);
-          client.sendConfirmResponse(confirmId, approved);
+          client.sendConfirmResponse(confirmId, approved, decision);
         })
       );
 
@@ -385,7 +400,14 @@ export function FloatingBar({ isDark: _isDark }: { isDark: boolean }) {
   });
 
   return (
-    <div className="ms-bar-shell">
+    <div
+      className="ms-bar-shell"
+      onMouseEnter={() => {
+        if (!voiceActive && settingsRef.current.voicePreconnectEnabled) {
+          realtimeRef.current?.preconnect();
+        }
+      }}
+    >
       {/* Windows UIPI 拦截一键管理员重启提示条 */}
       {uipiNotice && (
         <div ref={uipiCardRef} className="ms-uipi-card no-drag">

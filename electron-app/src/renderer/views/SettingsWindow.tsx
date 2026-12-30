@@ -12,6 +12,7 @@ import {
 } from "antd";
 import zhCN from "antd/locale/zh_CN";
 import {
+  ApiOutlined,
   AudioOutlined,
   CheckOutlined,
   CloudDownloadOutlined,
@@ -33,6 +34,7 @@ import {
 import brandLogoUrl from "../assets/logo.png";
 import { buildMiniCpmO55WsUrl, REALTIME_PRESETS } from "../realtime/manager";
 import { SidecarClient } from "../sidecar/client";
+import { DiagnosticsPanel } from "./DiagnosticsPanel";
 import {
   ExecutionBrainTab,
   GeneralTab,
@@ -709,6 +711,7 @@ function SettingsWindowInner({ isDark }: { isDark: boolean }) {
                 { key: "realtime", icon: <AudioOutlined />, label: "实时语音前台" },
                 { key: "antigravity", icon: <KeyOutlined />, label: "执行大脑 (VLM)" },
                 { key: "local_models", icon: <CloudDownloadOutlined />, label: "本地模型 (GGUF)" },
+                { key: "diagnostics", icon: <ApiOutlined />, label: "诊断与扩展" },
                 ...(isMacOS || isWindows
                   ? [
                       {
@@ -857,6 +860,8 @@ function SettingsWindowInner({ isDark }: { isDark: boolean }) {
                 }}
               />
             )}
+
+            {tab === "diagnostics" && <DiagnosticsPanel client={clientRef.current} />}
 
             {tab === "permissions" && (
               <PermissionsTab

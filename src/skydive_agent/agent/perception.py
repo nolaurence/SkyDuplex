@@ -49,6 +49,57 @@ async def capture_ui_tree_snapshot(
         return None
 
 
+async def capture_ui_tree_observation(
+    frame: ScreenFrame | None,
+    *,
+    enabled: bool,
+    custom_provider: Callable[[ScreenFrame | None], str] | None,
+    dry_run: bool,
+    target: str,
+    max_nodes: int,
+    timeout_ms: int,
+    coord_space: str,
+    prefetched: UIElementsSnapshot | None = None,
+    query: str = "",
+    allow_without_frame: bool = False,
+) -> tuple[str, dict[str, ResolvedUIElement], bool]:
+    """Capture active-window UI elements summary, `@eN` ref map, and density flag."""
+    if not enabled or (frame is None and not allow_without_frame):
+        return "", {}, False
+    if custom_provider is not None:
+        try:
+            txt = custom_provider(frame)
+            if not txt:
+                return "", {}, False
+            formatted = str(txt).strip() + "\n"
+            control_lines = [ln for ln in formatted.splitlines() if ln.lstrip().startswith("- ")]
+            return formatted, parse_ui_refs_from_text(formatted), len(control_lines) >= 6
+        except Exception:
+            return "", {}, False
+    snap = prefetched
+    if snap is None:
+        if dry_run or target not in ("macos", "windows"):
+            return "", {}, False
+        try:
+            snap = await asyncio.to_thread(
+                capture_active_ui_elements,
+                target=target,
+                max_nodes=max_nodes,
+                timeout_ms=timeout_ms,
+            )
+        except Exception:
+            return "", {}, False
+    if snap is None or not snap.elements:
+        return "", {}, False
+    summary, refs = snap.build_prompt_and_refs(
+        coord_space=coord_space,
+        frame=frame,
+        max_nodes=max_nodes,
+        query=query,
+    )
+    return summary, refs, snap.is_dense_enough()
+
+
 async def capture_ui_tree_note_and_refs(
     frame: ScreenFrame | None,
     *,
@@ -60,39 +111,23 @@ async def capture_ui_tree_note_and_refs(
     timeout_ms: int,
     coord_space: str,
     prefetched: UIElementsSnapshot | None = None,
+    query: str = "",
 ) -> tuple[str, dict[str, ResolvedUIElement]]:
     """Format compact active-window UI elements summary AND its `@eN` ref map (silent empty fallback)."""
-    if not enabled or frame is None:
-        return "", {}
-    if custom_provider is not None:
-        try:
-            txt = custom_provider(frame)
-            if not txt:
-                return "", {}
-            formatted = str(txt).strip() + "\n"
-            return formatted, parse_ui_refs_from_text(formatted)
-        except Exception:
-            return "", {}
-    snap = prefetched
-    if snap is None:
-        if dry_run or target not in ("macos", "windows"):
-            return "", {}
-        try:
-            snap = await asyncio.to_thread(
-                capture_active_ui_elements,
-                target=target,
-                max_nodes=max_nodes,
-                timeout_ms=timeout_ms,
-            )
-        except Exception:
-            return "", {}
-    if snap is None or not snap.elements:
-        return "", {}
-    return snap.build_prompt_and_refs(
-        coord_space=coord_space,
-        frame=frame,
+    summary, refs, _ = await capture_ui_tree_observation(
+        frame,
+        enabled=enabled,
+        custom_provider=custom_provider,
+        dry_run=dry_run,
+        target=target,
         max_nodes=max_nodes,
+        timeout_ms=timeout_ms,
+        coord_space=coord_space,
+        prefetched=prefetched,
+        query=query,
+        allow_without_frame=False,
     )
+    return summary, refs
 
 
 def resolve_element_refs(

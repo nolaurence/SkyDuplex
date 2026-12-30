@@ -54,7 +54,7 @@ export interface MainIpcDeps {
   getWindowsElevation: () => WindowsElevationStatus;
   relaunchAsAdmin: () => Promise<RelaunchAsAdminResult>;
   onConfirmOpen: (req: ConfirmRequestMessage) => void;
-  onConfirmDecide: (data: { confirmId: string; approved: boolean }) => void;
+  onConfirmDecide: (data: { confirmId: string; approved: boolean; decision?: "allow_once" | "allow_session" | "deny" }) => void;
 }
 
 /** 统一注册主进程全部 ipcMain.handle / ipcMain.on 通道 */
@@ -172,7 +172,10 @@ export function registerMainIpcHandlers(deps: MainIpcDeps): void {
     deps.onConfirmOpen(req);
   });
 
-  ipcMain.handle("confirm:decide", (_ev, data: { confirmId: string; approved: boolean }) => {
-    deps.onConfirmDecide(data);
-  });
+  ipcMain.handle(
+    "confirm:decide",
+    (_ev, data: { confirmId: string; approved: boolean; decision?: "allow_once" | "allow_session" | "deny" }) => {
+      deps.onConfirmDecide(data);
+    }
+  );
 }

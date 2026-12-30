@@ -2,6 +2,7 @@ import React from "react";
 import { Alert, Button, Card, Col, Flex, Form, Input, Row, Segmented, Select, Space, Tag, Typography } from "antd";
 import { LoginOutlined, LogoutOutlined, ReloadOutlined } from "@ant-design/icons";
 import type { AntigravityAuthStatus, AppSettings } from "../../../shared/protocol";
+import { SettingToggleRow } from "./SettingToggleRow";
 
 const { Text } = Typography;
 
@@ -166,6 +167,42 @@ export function ExecutionBrainTab({
               </Typography.Link>
             </Text>
           )}
+        </Space>
+      </Card>
+
+      <Card variant="outlined" title="CUA 感知与提速策略">
+        <Space orientation="vertical" size={14} style={{ width: "100%" }}>
+          <Flex justify="space-between" align="center" gap={16}>
+            <div>
+              <div style={{ fontWeight: 500 }}>按需截屏策略（Screenshot Mode）</div>
+              <Text type="secondary" style={{ fontSize: 12 }}>
+                auto：AX/UIA 控件树足够丰富时跳过冗余截屏以节省视觉 Token；always：每步均附带截屏；off：纯控件树模式
+              </Text>
+            </div>
+            <Segmented
+              value={settings.screenshotMode}
+              onChange={(val) =>
+                onUpdateSettings((p) => ({ ...p, screenshotMode: val as "always" | "auto" | "off" }))
+              }
+              options={[
+                { label: "always", value: "always" },
+                { label: "auto", value: "auto" },
+                { label: "off", value: "off" },
+              ]}
+            />
+          </Flex>
+          <SettingToggleRow
+            title="启用动作组批处理（ops_group）"
+            description="允许单次规划输出一组连贯原子操作（最多 16 步）并逐条校验回执，减少 VLM 往返次数"
+            checked={settings.opsGroupEnabled}
+            onChange={(checked) => onUpdateSettings((p) => ({ ...p, opsGroupEnabled: checked }))}
+          />
+          <SettingToggleRow
+            title="后台 Planner 1-Token 预热"
+            description="开口瞬间预热 VLM TLS 连接与系统提示词 Prefix Cache（正式规划开始时自动取消未完成预热）"
+            checked={settings.plannerPrewarmEnabled}
+            onChange={(checked) => onUpdateSettings((p) => ({ ...p, plannerPrewarmEnabled: checked }))}
+          />
         </Space>
       </Card>
     </>

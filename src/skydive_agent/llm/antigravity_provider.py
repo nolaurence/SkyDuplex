@@ -805,6 +805,12 @@ class SwitchableDualModeLLM:
             return await active.prefill_cache(messages)  # type: ignore[attr-defined]
         return 0.0
 
+    async def prewarm_planner(self, system_prompt: str) -> float:
+        active = self._active()
+        if hasattr(active, "prewarm_planner"):
+            return await active.prewarm_planner(system_prompt)  # type: ignore[attr-defined]
+        return 0.0
+
     async def detect_max_model_len(self) -> int | None:
         active = self._active()
         if hasattr(active, "detect_max_model_len"):

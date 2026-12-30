@@ -141,6 +141,9 @@ export function buildSidecarSessionConfig(
     dpiMode: cfg.dpiMode,
     safetyConfirmEnabled: cfg.safetyConfirmEnabled,
     dryRun: cfg.dryRun,
+    screenshotMode: cfg.screenshotMode,
+    opsGroupEnabled: cfg.opsGroupEnabled,
+    plannerPrewarmEnabled: cfg.plannerPrewarmEnabled,
     frameStreamEnabled: cfg.sendScreenFramesToRealtime && realtimeActive,
     frameFps: cfg.frameFps,
   };

@@ -252,6 +252,34 @@ async def prepare_fast_turn(rt: Any, state: GoalLoopState) -> PreparedFastTurn:
         state.recalled_history = ""
 
     latest_attached = attach_extra_frames[-1] if attach_extra_frames else attach_frame
+    screenshot_mode = (getattr(rt.cfg.agent, "screenshot_mode", "always") or "always").strip().lower()
+    ui_note = ""
+    ui_refs = {}
+    ui_dense = False
+    if not (step == 1 and (state.proactive_watch or state.early_partial or state.instant_clear)):
+        ui_note, ui_refs, ui_dense = await rt._capture_ui_tree_observation(
+            latest_attached,
+            query=state.goal,
+            prefetched=state.prefetched_ui_snap,
+        )
+    state.prefetched_ui_snap = None
+    rt._active_ui_refs = ui_refs
+
+    if screenshot_mode == "off":
+        attach_frame = None
+        attach_extra_frames = []
+        latest_attached = None
+    elif screenshot_mode == "auto" and ui_dense and not had_live_motion and step > 1:
+        # Skip redundant screenshot upload when dense AX/UIA elements are available on follow-up steps
+        attach_frame = None
+        attach_extra_frames = []
+        latest_attached = None
+        fast_user_text = (
+            f"{fast_user_text}\n"
+            "[screenshot=auto: omitted screenshot because AX/UIA elements are dense; "
+            "use exact @(X,Y) coordinates below]"
+        )
+
     if latest_attached is not None:
         rt._last_visual_seq_seen = latest_attached.seq
         if (
@@ -271,16 +299,8 @@ async def prepare_fast_turn(rt: Any, state: GoalLoopState) -> PreparedFastTurn:
                 else:
                     attach_frame = ruled
                 latest_attached = ruled
-        if not (step == 1 and (state.proactive_watch or state.early_partial or state.instant_clear)):
-            ui_note, ui_refs = await rt._capture_ui_tree_note_and_refs(
-                latest_attached, prefetched=state.prefetched_ui_snap
-            )
-            state.prefetched_ui_snap = None
-            rt._active_ui_refs = ui_refs
-            if ui_note:
-                fast_user_text = f"{fast_user_text}\n{ui_note.rstrip()}"
-    else:
-        state.prefetched_ui_snap = None
+    if ui_note:
+        fast_user_text = f"{fast_user_text}\n{ui_note.rstrip()}"
 
     state.post_action_stale_note = ""
     ephemeral_probe = step == 1 and (state.proactive_watch or state.early_partial)

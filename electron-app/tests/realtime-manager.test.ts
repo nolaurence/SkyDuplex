@@ -288,7 +288,11 @@ describe("RealtimeVoiceManager", () => {
         call: { name: "run_cua", arguments: JSON.stringify({ intent: "重复调用" }) },
       });
       expect(spies.onDispatchIntent).toHaveBeenCalledTimes(1);
-      expect(spies.onDispatchIntent).toHaveBeenCalledWith("打开设置", "auto");
+      expect(spies.onDispatchIntent).toHaveBeenCalledWith(
+        "打开设置",
+        "auto",
+        expect.objectContaining({ kind: "cua", callId: "tc_1" })
+      );
       const toolResults = ws.sentJson().filter((m) => m.type === "input.tool_result");
       expect(toolResults).toHaveLength(1);
       expect(toolResults[0].tool_call_id).toBe("tc_1");
@@ -398,7 +402,11 @@ describe("RealtimeVoiceManager", () => {
         name: "run_cua",
         arguments: JSON.stringify({ intent: "向下滚动", mode: "fast" }),
       });
-      expect(spies.onDispatchIntent).toHaveBeenCalledWith("向下滚动", "fast");
+      expect(spies.onDispatchIntent).toHaveBeenCalledWith(
+        "向下滚动",
+        "fast",
+        expect.objectContaining({ kind: "cua", callId: "call_1" })
+      );
       expect(ws.sentJson().some((m) => m.type === "conversation.item.create")).toBe(true);
       expect(ws.sentJson().some((m) => m.type === "response.create")).toBe(true);
 
@@ -417,7 +425,7 @@ describe("RealtimeVoiceManager", () => {
         name: "confirm_cua",
         arguments: JSON.stringify({ approved: true }),
       });
-      expect(spies.onConfirmDecision).toHaveBeenCalledWith("cfm_42", true);
+      expect(spies.onConfirmDecision).toHaveBeenCalledWith("cfm_42", true, "allow_once");
 
       ws.triggerMessage({
         type: "response.function_call_arguments.done",
@@ -464,7 +472,11 @@ describe("RealtimeVoiceManager", () => {
           functionCalls: [{ id: "fc_1", name: "steer_cua", args: { feedback: "点右上角关闭" } }],
         },
       });
-      expect(spies.onDispatchIntent).toHaveBeenCalledWith("点右上角关闭", "auto");
+      expect(spies.onDispatchIntent).toHaveBeenCalledWith(
+        "点右上角关闭",
+        "auto",
+        expect.objectContaining({ kind: "cua", callId: "fc_1" })
+      );
       const toolResp = ws.sentJson().find((m) => "toolResponse" in m);
       expect(toolResp).toBeDefined();
 
@@ -507,7 +519,11 @@ describe("RealtimeVoiceManager", () => {
       expect(spies.onTranscript).toHaveBeenLastCalledWith("user", "你好");
 
       ws.triggerMessage({ type: "tool_call", name: "run_cua", arguments: { intent: "打开记事本" } });
-      expect(spies.onDispatchIntent).toHaveBeenCalledWith("打开记事本", "auto");
+      expect(spies.onDispatchIntent).toHaveBeenCalledWith(
+        "打开记事本",
+        "auto",
+        expect.objectContaining({ kind: "cua" })
+      );
 
       const sentBefore = ws.sent.length;
       mgr.notifyTaskEvent({
@@ -614,6 +630,84 @@ describe("RealtimeVoiceManager", () => {
       // Provider change triggers restart
       mgr.updateSettings({ ...base, realtimeProvider: "qwen_omni_realtime" });
       expect(MockWebSocket.instances).toHaveLength(2);
+    });
+  });
+
+  describe("Architecture upgrades: preconnect, delegate_task, tiered confirm & speech preference", () => {
+    it("supports delegate_task (coding agent) and tiered confirm_cua decisions", async () => {
+      const onSpeechPreferenceChange = vi.fn();
+      const { actions, spies } = createActions();
+      const mgr = new RealtimeVoiceManager(
+        makeSettings({
+          realtimeProvider: "openai_realtime",
+          realtimeEndpoint: "wss://api.openai.com/v1/realtime",
+          realtimeModel: "gpt-4o-realtime-preview",
+          realtimeApiKey: "sk-openai-123",
+        }),
+        { ...actions, onSpeechPreferenceChange }
+      );
+      await mgr.start();
+      const ws = MockWebSocket.instances[0];
+      ws.triggerOpen();
+
+      // delegate_task with kind="coding"
+      ws.triggerMessage({
+        type: "response.function_call_arguments.done",
+        call_id: "call_code_1",
+        name: "delegate_task",
+        arguments: JSON.stringify({ message: "修复登录单测", kind: "coding", agent: "codex" }),
+      });
+      expect(spies.onDispatchIntent).toHaveBeenCalledWith(
+        "修复登录单测",
+        "auto",
+        expect.objectContaining({ kind: "coding", agent: "codex", callId: "call_code_1" })
+      );
+
+      // confirm_cua with allow_session decision
+      mgr.setPendingConfirm("cfm_tier_1");
+      ws.triggerMessage({
+        type: "response.function_call_arguments.done",
+        call_id: "call_cfm_1",
+        name: "confirm_cua",
+        arguments: JSON.stringify({ approved: true, decision: "allow_session" }),
+      });
+      expect(spies.onConfirmDecision).toHaveBeenCalledWith("cfm_tier_1", true, "allow_session");
+
+      // Speech preference voice commands
+      ws.triggerMessage({
+        type: "conversation.item.input_audio_transcription.completed",
+        transcript: "先别说话",
+      });
+      expect(onSpeechPreferenceChange).toHaveBeenLastCalledWith("quiet");
+
+      ws.triggerMessage({
+        type: "conversation.item.input_audio_transcription.completed",
+        transcript: "恢复默认",
+      });
+      expect(onSpeechPreferenceChange).toHaveBeenLastCalledWith("default");
+    });
+
+    it("reuses warm preconnected WebSocket on start()", async () => {
+      const { actions } = createActions();
+      const mgr = new RealtimeVoiceManager(
+        makeSettings({
+          realtimeProvider: "minicpm_o_5_5",
+          sendScreenFramesToRealtime: false,
+          voicePreconnectEnabled: true,
+        }),
+        actions
+      );
+      mgr.preconnect();
+      expect(MockWebSocket.instances).toHaveLength(1);
+      const warmWs = MockWebSocket.instances[0];
+      warmWs.triggerOpen();
+      warmWs.triggerMessage({ type: "session.created" });
+
+      await mgr.start();
+      // Should adopt the preconnected socket instead of creating a second one
+      expect(MockWebSocket.instances).toHaveLength(1);
+      expect(mgr.isActive).toBe(true);
+      mgr.stop();
     });
   });
 });

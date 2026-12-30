@@ -340,15 +340,15 @@ def test_local_omni_models_catalog_and_api(tmp_path: Path):
     mgr = LocalModelManager(models_root=tmp_path / "models")
     listing = mgr.list_models()
     ids = {m["id"] for m in listing["models"]}
-    assert ids == {"qwen3-omni", "minicpm-o-4.5", "baichuan-omni-1.5"}
-    assert len(LOCAL_OMNI_CATALOG) == 3
+    assert ids == {"minicpm-o-5.5", "qwen3-omni", "minicpm-o-4.5", "baichuan-omni-1.5"}
+    assert len(LOCAL_OMNI_CATALOG) == 4
 
     app = _make_test_app(tmp_path)
     with TestClient(app) as client:
         r = client.get("/v1/models/local")
         assert r.status_code == 200
         body = r.json()
-        assert {m["id"] for m in body["models"]} == {"qwen3-omni", "minicpm-o-4.5", "baichuan-omni-1.5"}
+        assert {m["id"] for m in body["models"]} == {"minicpm-o-5.5", "qwen3-omni", "minicpm-o-4.5", "baichuan-omni-1.5"}
         assert "hardware" in body and "totalVramGb" in body["hardware"]
 
         # Test dynamic models storage directory change (without mutating real user config)

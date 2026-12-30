@@ -59,6 +59,7 @@ from .frame_utils import (
 from .perception import (
     FAST_OUTPUT_DIRECTIVE as _FAST_OUTPUT,
     capture_ui_tree_note_and_refs,
+    capture_ui_tree_observation,
     capture_ui_tree_snapshot,
     resolve_element_refs,
 )
@@ -248,11 +249,35 @@ class SkyDiveRuntime:
             timeout_ms=self.cfg.agent.ui_tree_timeout_ms,
         )
 
+    async def _capture_ui_tree_observation(
+        self,
+        frame: ScreenFrame | None,
+        *,
+        query: str = "",
+        prefetched: UIElementsSnapshot | None = None,
+    ) -> tuple[str, dict[str, ResolvedUIElement], bool]:
+        """生成活动窗口控件树摘要（带查询词相关性排序）、`@eN` 引用映射与密度判定。"""
+        allow_no_frame = (getattr(self.cfg.agent, "screenshot_mode", "always") or "always").strip().lower() != "always"
+        return await capture_ui_tree_observation(
+            frame,
+            enabled=self.cfg.agent.ui_tree_enabled,
+            custom_provider=self._ui_tree_provider,
+            dry_run=self.cfg.agent.dry_run,
+            target=self._resolved_target(),
+            max_nodes=self.cfg.agent.ui_tree_max_nodes,
+            timeout_ms=self.cfg.agent.ui_tree_timeout_ms,
+            coord_space=self.cfg.agent.coord_space,
+            prefetched=prefetched,
+            query=query,
+            allow_without_frame=allow_no_frame,
+        )
+
     async def _capture_ui_tree_note_and_refs(
         self,
         frame: ScreenFrame | None,
         *,
         prefetched: UIElementsSnapshot | None = None,
+        query: str = "",
     ) -> tuple[str, dict[str, ResolvedUIElement]]:
         """生成活动窗口控件树摘要及其 `@eN` 引用映射（异常时静默降级为空）。"""
         return await capture_ui_tree_note_and_refs(
@@ -265,6 +290,7 @@ class SkyDiveRuntime:
             timeout_ms=self.cfg.agent.ui_tree_timeout_ms,
             coord_space=self.cfg.agent.coord_space,
             prefetched=prefetched,
+            query=query,
         )
 
     async def _capture_ui_tree_note(
@@ -272,9 +298,10 @@ class SkyDiveRuntime:
         frame: ScreenFrame | None,
         *,
         prefetched: UIElementsSnapshot | None = None,
+        query: str = "",
     ) -> str:
         """仅返回活动窗口控件树摘要文本。"""
-        txt, _ = await self._capture_ui_tree_note_and_refs(frame, prefetched=prefetched)
+        txt, _, _ = await self._capture_ui_tree_observation(frame, query=query, prefetched=prefetched)
         return txt
 
     def _resolve_element_refs(self, cmd: ActionCommand) -> tuple[ActionCommand | None, str | None]:

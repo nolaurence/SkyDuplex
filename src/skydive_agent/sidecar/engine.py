@@ -49,9 +49,19 @@ from ..actions.windows_executor import (
 from ..agent.runtime import SkyDiveRuntime
 from ..config import sanitize_ascii_field
 from ..context.history_store import HistoryStore
+from ..context.sqlite_memory import ForegroundMemoryStore
 from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
+from .bus import AgentBus, TaskLedger
 from .fast_path import is_follow_up_input_intent, match_direct_type_commands, match_fast_path_commands
-from .safety import ApprovalGate, assess_action_risk, assess_intent_risk
+from .safety import (
+    ApprovalGate,
+    SpeechPreferenceState,
+    assess_action_risk,
+    assess_intent_risk,
+    parse_speech_preference,
+)
+from .telemetry import LatencyTracker
+from .tool_bridge import ExternalToolBridge
 
 
 def _now_ms() -> int:
@@ -95,6 +105,7 @@ class _SidecarGuardedExecutor:
                     risk_level=risk.level,
                     target=risk.target,
                     task_id=self._session.current_task_id,
+                    category=risk.category,
                     emit_request=self._session.send_json,
                     timeout_s=self._session.runtime.cfg.agent.safety_confirm_timeout_s,
                 )
@@ -133,6 +144,11 @@ class SidecarSession:
         executor: ActionExecutor | None = None,
         frame_capturer: Any | None = None,
         model_manager: Any | None = None,
+        bus: AgentBus | None = None,
+        memory_store: ForegroundMemoryStore | None = None,
+        telemetry: LatencyTracker | None = None,
+        tool_bridge: ExternalToolBridge | None = None,
+        approval_gate: ApprovalGate | None = None,
     ) -> None:
         self.ws = ws
         self.base_runtime = base_runtime
@@ -140,9 +156,15 @@ class SidecarSession:
         self._send_lock = asyncio.Lock()
         self._closed = False
         self._model_manager = model_manager
+        self.bus = bus or AgentBus()
+        self.memory_store = memory_store
+        self.telemetry = telemetry or LatencyTracker()
+        self.tool_bridge = tool_bridge or ExternalToolBridge()
+        self.task_ledger = TaskLedger()
+        self.speech_pref = SpeechPreferenceState()
 
         cfg = copy.deepcopy(base_runtime.cfg)
-        self.approval_gate = ApprovalGate(default_timeout_s=cfg.agent.safety_confirm_timeout_s)
+        self.approval_gate = approval_gate or ApprovalGate(default_timeout_s=cfg.agent.safety_confirm_timeout_s)
 
         if executor is not None:
             inner_exec = executor
@@ -185,11 +207,13 @@ class SidecarSession:
         self.summary: str = "就绪，等待语音或文本指令"
         self.active_app: str = ""
         self.current_task_id: str | None = None
+        self.current_trace_id: str | None = None
         self.current_goal: str | None = None
         self._last_task_reply: str | None = None
+        self._last_planner_prewarm_at: float = 0.0
         self._preapproved_tasks: set[str] = set()
         self._pending_steers: list[str] = []
-        self._queued_intents: list[tuple[str, str, str]] = []
+        self._queued_intents: list[tuple[str, str, str, str | None]] = []
         self._last_click_at: float = 0.0
         self._last_click_cmd: ActionCommand | None = None
         self._last_click_frame: ScreenFrame | None = None
@@ -238,10 +262,10 @@ class SidecarSession:
     def _macos_screen_permission_error(self) -> str | None:
         return self._macos_permission_error()
 
-    def _schedule_llm_warmup(self) -> None:
-        """Pre-warm TLS connection pool and `/models` context-window probe in background."""
+    def _schedule_llm_warmup(self, *, force_prewarm: bool = False) -> None:
+        """Pre-warm TLS connection pool, `/models` context-window probe, and optional 1-token planner warm-up."""
         llm = self.runtime.llm
-        if not hasattr(llm, "detect_max_model_len"):
+        if not hasattr(llm, "detect_max_model_len") and not hasattr(llm, "prewarm_planner"):
             return
         if self._warmup_task is not None and not self._warmup_task.done():
             self._warmup_task.cancel()
@@ -249,15 +273,33 @@ class SidecarSession:
         async def _do_warmup() -> None:
             try:
                 t0 = time.perf_counter()
-                srv_len = await llm.detect_max_model_len()  # type: ignore[attr-defined]
-                self.runtime._server_len_checked = True
-                eff = self.runtime.memory.set_server_max_model_len(srv_len)
+                srv_len = None
+                if hasattr(llm, "detect_max_model_len"):
+                    srv_len = await llm.detect_max_model_len()  # type: ignore[attr-defined]
+                    self.runtime._server_len_checked = True
+                    eff = self.runtime.memory.set_server_max_model_len(srv_len)
+                else:
+                    eff = self.runtime.memory.effective_max_tokens
                 dt = (time.perf_counter() - t0) * 1000.0
                 print(
                     f"[WARMUP] LLM endpoint ready in {dt:.0f}ms "
                     f"(server_max_model_len={srv_len}, effective_window={eff})",
                     flush=True,
                 )
+                now_m = time.monotonic()
+                interval_s = max(5.0, float(self.runtime.cfg.agent.planner_prewarm_interval_s))
+                if (
+                    self.runtime.cfg.agent.planner_prewarm_enabled
+                    and hasattr(llm, "prewarm_planner")
+                    and (force_prewarm or (now_m - self._last_planner_prewarm_at) >= interval_s)
+                    and self.runtime.is_idle
+                ):
+                    self._last_planner_prewarm_at = now_m
+                    pw_ms = await llm.prewarm_planner(self.runtime.memory.system_prompt)  # type: ignore[attr-defined]
+                    if pw_ms > 0:
+                        print(f"[WARMUP] Planner 1-token prewarm completed in {pw_ms:.0f}ms", flush=True)
+            except asyncio.CancelledError:
+                raise
             except Exception:
                 pass
 
@@ -379,16 +421,23 @@ class SidecarSession:
 
     async def _on_runtime_event(self, ev: EngineEvent) -> None:
         tid = self.current_task_id
+        tr_id = self.current_trace_id
         if ev.type == "action.emit":
             raw = str(ev.data.get("raw") or "")
             verb = str(ev.data.get("verb") or "")
             if verb and verb != "noop":
                 await self.push_status("acting", f"正在执行：{raw}", task_id=tid)
+                if tr_id and self.runtime.llm.last_ttft_ms is not None:
+                    self.telemetry.record_stage(tr_id, "vlm_first_token_ms", float(self.runtime.llm.last_ttft_ms))
         elif ev.type == "action.result":
             raw = str(ev.data.get("raw") or "")
             ok = bool(ev.data.get("ok"))
             err = ev.data.get("error")
+            elapsed = ev.data.get("elapsed_ms")
+            if tr_id and isinstance(elapsed, (int, float)):
+                self.telemetry.record_stage(tr_id, "action_exec_ms", float(elapsed))
             if tid:
+                self.task_ledger.update(tid, inc_step=True, summary=f"步骤{'完成' if ok else '失败'}：{raw}")
                 msg = f"步骤完成：{raw}" if ok else f"步骤失败：{raw} ({err})"
                 await self.push_task_event(tid, "step_done", msg)
         elif ev.type == "reflection.started":
@@ -397,6 +446,8 @@ class SidecarSession:
             text = str(ev.data.get("text") or "").strip()
             if text and tid:
                 self._last_task_reply = text
+                if self.memory_store is not None:
+                    self.memory_store.record_turn(self.session_id, "assistant", text, kind="reply", task_id=tid)
                 await self.push_task_event(tid, "step_done", text, reply=text)
         elif ev.type == "error":
             msg = str(ev.data.get("message") or "执行发生异常")
@@ -420,32 +471,119 @@ class SidecarSession:
         self._last_task_reply = None
 
     async def handle_user_intent(self, msg: dict[str, Any]) -> None:
-        text = str(msg.get("text") or "").strip()
+        text = str(msg.get("text") or msg.get("message") or "").strip()
         if not text:
             return
-        task_id = str(msg.get("id") or f"task_{uuid.uuid4().hex[:10]}")
+        task_id = str(msg.get("id") or msg.get("taskId") or f"task_{uuid.uuid4().hex[:10]}")
+        trace_id = str(msg.get("traceId") or f"tr_{uuid.uuid4().hex[:12]}")
         mode = str(msg.get("mode") or "auto").strip().lower()
+        kind = str(msg.get("kind") or "cua").strip().lower()
+        origin_call_id = str(msg.get("callId") or "") or None
+
+        # Zero-LLM explicit speech preference control ("先别说话" / "完成时告诉我" / "恢复默认")
+        if pref := parse_speech_preference(text):
+            new_mode, dur_s = pref
+            self.speech_pref.mode = new_mode
+            self.speech_pref.expires_at = (time.monotonic() + dur_s) if dur_s is not None else None
+            label = {"quiet": "已切换为静音模式", "announce_on_finish": "仅在任务完成时播报", "default": "已恢复默认语音播报"}[new_mode]
+            await self.bus.publish(
+                "speech.preference",
+                {"mode": new_mode, "durationS": dur_s, "summary": label},
+                source="sidecar",
+                trace_id=trace_id,
+            )
+            await self.push_task_event(task_id, "completed", label, reply=label if new_mode != "quiet" else None)
+            await self.push_status("idle", label, task_id=None)
+            return
+
+        if self.memory_store is not None:
+            self.memory_store.record_turn(self.session_id, "user", text, kind=kind, task_id=task_id)
+
+        self.task_ledger.create(text, task_id=task_id, kind=kind, trace_id=trace_id, origin_call_id=origin_call_id)
+        self.telemetry.start_trace(trace_id=trace_id, task_id=task_id, intent=text, route=kind)
+        await self.bus.publish(
+            "task.delegated",
+            {"taskId": task_id, "goal": text, "mode": mode, "kind": kind},
+            source="foreground",
+            trace_id=trace_id,
+            task_id=task_id,
+        )
+
+        # Cancel any in-flight speculative planner warm-up as soon as real planning starts
+        if self._warmup_task is not None and not self._warmup_task.done():
+            self._warmup_task.cancel()
+            self._warmup_task = None
+
+        # Direct coding-agent / MCP delegation via unified `delegate_task`
+        if kind == "coding":
+            agent_id = str(msg.get("agent") or "claude").strip().lower()
+            workspace = str(msg.get("workspace") or "").strip() or None
+            use_wt = bool(msg.get("useWorktree", False))
+            asyncio.create_task(self._execute_coding_task(task_id, trace_id, agent_id, text, workspace, use_wt))
+            return
 
         # Full-duplex sequential chaining: if the user says "点输入框" and immediately follows up with
         # "输入 xxx" / "回车" while the click task is still finishing, queue the follow-up instead of
         # aborting the in-flight click (which would otherwise lose the click target & input focus).
         if self._task_runner is not None and not self._task_runner.done():
             if is_follow_up_input_intent(text) and len(self._queued_intents) < 4:
-                self._queued_intents.append((task_id, text, mode))
+                self._queued_intents.append((task_id, text, mode, trace_id))
                 await self.push_task_event(task_id, "started", f"等待上一步点击完成后立即执行：{text}")
                 return
             await self._cancel_active_runner("superseded_by_new_intent", emit_aborted=True)
 
-        self._start_intent_task(task_id, text, mode)
+        self._start_intent_task(task_id, text, mode, trace_id=trace_id)
 
-    def _start_intent_task(self, task_id: str, text: str, mode: str) -> None:
+    async def _execute_coding_task(
+        self,
+        task_id: str,
+        trace_id: str,
+        agent_id: str,
+        prompt: str,
+        workspace: str | None,
+        use_worktree: bool,
+    ) -> None:
+        self.task_ledger.update(task_id, status="running", summary=f"正在运行本地 Coding Agent ({agent_id})...")
+        await self.push_task_event(task_id, "started", f"正在交由 {agent_id} 处理：{prompt}")
+        try:
+            res = await self.tool_bridge.run_coding_agent(
+                agent_id,
+                prompt,
+                workspace=workspace,
+                use_worktree=use_worktree,
+                run_id=task_id,
+            )
+            ok = bool(res.get("ok"))
+            reply_text = (res.get("stdout") or res.get("stderr") or ("执行完成" if ok else "执行失败"))[:300]
+            outcome = "completed" if ok else "failed"
+            self.task_ledger.update(task_id, status=outcome, summary=reply_text, reply=reply_text)
+            self.telemetry.finish_trace(trace_id, status=outcome, route="coding")
+            if self.memory_store is not None:
+                self.memory_store.record_receipt(self.session_id, task_id, prompt, outcome, reply_text)
+            await self.bus.publish(
+                "task.finished",
+                {"taskId": task_id, "outcome": outcome, "summary": reply_text},
+                source="coding_bridge",
+                trace_id=trace_id,
+                task_id=task_id,
+            )
+            await self.push_task_event(task_id, outcome, reply_text, reply=reply_text)
+        except Exception as exc:
+            err = f"Coding Agent 执行异常：{exc}"
+            self.task_ledger.update(task_id, status="failed", summary=err)
+            self.telemetry.finish_trace(trace_id, status="failed", route="coding")
+            await self.push_task_event(task_id, "failed", err)
+
+    def _start_intent_task(self, task_id: str, text: str, mode: str, *, trace_id: str | None = None) -> None:
         self.current_task_id = task_id
+        self.current_trace_id = trace_id
         self.current_goal = text
         self._last_task_reply = None
         self._pending_steers.clear()
-        self._task_runner = asyncio.create_task(self._execute_intent(task_id, text, mode))
+        self.task_ledger.update(task_id, status="running", summary=f"开始执行：{text}")
+        self._task_runner = asyncio.create_task(self._execute_intent(task_id, text, mode, trace_id=trace_id))
 
-    async def _execute_intent(self, task_id: str, text: str, mode: str) -> None:
+    async def _execute_intent(self, task_id: str, text: str, mode: str, *, trace_id: str | None = None) -> None:
         completed_ok = False
         try:
             await self.push_task_event(task_id, "started", f"开始执行：{text}")
@@ -461,10 +599,13 @@ class SidecarSession:
                         risk_level=intent_risk.level,
                         target=intent_risk.target,
                         task_id=task_id,
+                        category=intent_risk.category,
                         emit_request=self.send_json,
                         timeout_s=self.runtime.cfg.agent.safety_confirm_timeout_s,
                     )
                     if not approved:
+                        self.task_ledger.update(task_id, status="aborted", summary=f"高危任务已取消（{reason}）")
+                        self.telemetry.finish_trace(trace_id, status="aborted")
                         await self.push_task_event(task_id, "aborted", f"高危任务已取消（{reason}）")
                         await self.push_status("idle", "已取消高危操作", task_id=None)
                         return
@@ -501,6 +642,18 @@ class SidecarSession:
                 print(
                     f"[FAST_PATH] {text!r} -> {', '.join(c.raw for c in fast_cmds)} in {dt_fast:.1f}ms",
                     flush=True,
+                )
+                self.telemetry.record_stage(trace_id, "action_exec_ms", dt_fast)
+                self.telemetry.finish_trace(trace_id, status="completed", route="fast_path")
+                self.task_ledger.update(task_id, status="completed", summary=f"已完成：{text}")
+                if self.memory_store is not None:
+                    self.memory_store.record_receipt(self.session_id, task_id, text, "completed", f"快路径已完成：{text}")
+                await self.bus.publish(
+                    "task.finished",
+                    {"taskId": task_id, "outcome": "completed", "route": "fast_path", "summary": f"已完成：{text}"},
+                    source="sidecar",
+                    trace_id=trace_id,
+                    task_id=task_id,
                 )
                 await self.push_task_event(task_id, "completed", f"已完成：{text}")
                 await self.push_status("idle", f"已完成：{text}", task_id=None)
@@ -554,30 +707,50 @@ class SidecarSession:
                 if status == "completed":
                     final_reply = self._last_task_reply
                     done_msg = final_reply if final_reply else f"任务完成：{text}"
+                    self.task_ledger.update(task_id, status="completed", summary=done_msg, reply=final_reply)
+                    self.telemetry.finish_trace(trace_id, status="completed", route="vlm")
+                    if self.memory_store is not None:
+                        self.memory_store.record_receipt(self.session_id, task_id, text, "completed", done_msg)
+                    await self.bus.publish(
+                        "task.finished",
+                        {"taskId": task_id, "outcome": "completed", "route": "vlm", "summary": done_msg},
+                        source="sidecar",
+                        trace_id=trace_id,
+                        task_id=task_id,
+                    )
                     await self.push_task_event(task_id, "completed", done_msg, reply=final_reply)
                     await self.push_status("idle", final_reply or f"已完成：{text}", task_id=None)
                     completed_ok = True
                 elif status == "stopped":
+                    self.task_ledger.update(task_id, status="aborted", summary="任务已中止")
+                    self.telemetry.finish_trace(trace_id, status="aborted", route="vlm")
                     await self.push_task_event(task_id, "aborted", "任务已中止")
                     await self.push_status("idle", "已中止当前任务", task_id=None)
                 else:
                     err_msg = str(result.get("error") or status)
+                    self.task_ledger.update(task_id, status="failed", summary=f"任务未完成：{err_msg}")
+                    self.telemetry.finish_trace(trace_id, status="failed", route="vlm")
+                    if self.memory_store is not None:
+                        self.memory_store.record_receipt(self.session_id, task_id, text, "failed", err_msg)
                     await self.push_task_event(task_id, "failed", f"任务未完成：{err_msg}")
                     await self.push_status("error", f"执行异常：{err_msg}", task_id=task_id)
                 break
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            self.task_ledger.update(task_id, status="failed", summary=f"执行异常：{exc}")
+            self.telemetry.finish_trace(trace_id, status="failed")
             await self.push_task_event(task_id, "failed", f"执行异常：{exc}")
             await self.push_status("error", f"执行异常：{exc}", task_id=task_id)
         finally:
             self._preapproved_tasks.discard(task_id)
             if self.current_task_id == task_id:
                 self.current_task_id = None
+                self.current_trace_id = None
                 self.current_goal = None
             if completed_ok and not self._closed and self._queued_intents:
-                next_tid, next_text, next_mode = self._queued_intents.pop(0)
-                self._start_intent_task(next_tid, next_text, next_mode)
+                next_tid, next_text, next_mode, next_tr = self._queued_intents.pop(0)
+                self._start_intent_task(next_tid, next_text, next_mode, trace_id=next_tr)
             elif not completed_ok and self._queued_intents:
                 self._queued_intents.clear()
 
@@ -605,8 +778,13 @@ class SidecarSession:
     async def handle_confirm_response(self, msg: dict[str, Any]) -> None:
         confirm_id = str(msg.get("confirmId") or "")
         approved = bool(msg.get("approved", False))
+        decision = msg.get("decision")
         if confirm_id:
-            self.approval_gate.resolve(confirm_id, approved)
+            self.approval_gate.resolve(
+                confirm_id,
+                approved,
+                decision=str(decision) if isinstance(decision, str) else None,
+            )
 
     async def handle_session_config(self, msg: dict[str, Any]) -> None:
         cfg_llm = self.runtime.cfg.llm
@@ -668,6 +846,17 @@ class SidecarSession:
             self._frame_fps = max(0.2, min(4.0, float(msg["frameFps"])))
         if isinstance(msg.get("frameStreamEnabled"), bool):
             self._set_frame_stream(msg["frameStreamEnabled"])
+        if isinstance(msg.get("screenshotMode"), str):
+            sm = msg["screenshotMode"].strip().lower()
+            if sm in ("always", "auto", "off"):
+                cfg_agent.screenshot_mode = sm
+                self.base_runtime.cfg.agent.screenshot_mode = sm
+        if isinstance(msg.get("opsGroupEnabled"), bool):
+            cfg_agent.ops_group_enabled = msg["opsGroupEnabled"]
+            self.base_runtime.cfg.agent.ops_group_enabled = msg["opsGroupEnabled"]
+        if isinstance(msg.get("plannerPrewarmEnabled"), bool):
+            cfg_agent.planner_prewarm_enabled = msg["plannerPrewarmEnabled"]
+            self.base_runtime.cfg.agent.planner_prewarm_enabled = msg["plannerPrewarmEnabled"]
 
         await self.push_status(self.state, "配置已热更新", task_id=self.current_task_id)
 
@@ -767,7 +956,7 @@ class SidecarSession:
                 if not isinstance(msg, dict):
                     continue
                 mtype = str(msg.get("type") or "").strip().lower()
-                if mtype == "user_intent":
+                if mtype in ("user_intent", "delegate_task"):
                     await self.handle_user_intent(msg)
                 elif mtype == "steer":
                     await self.handle_steer(msg)
@@ -777,6 +966,10 @@ class SidecarSession:
                     await self.handle_confirm_response(msg)
                 elif mtype == "session_config":
                     await self.handle_session_config(msg)
+                elif mtype == "telemetry_report":
+                    self.telemetry.ingest_foreground_report(msg)
+                elif mtype == "prewarm":
+                    self._schedule_llm_warmup(force_prewarm=True)
                 elif mtype == "ping":
                     await self.send_json({"type": "pong", "timestamp": _now_ms()})
         except WebSocketDisconnect:

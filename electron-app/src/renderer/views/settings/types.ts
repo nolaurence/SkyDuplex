@@ -1,4 +1,4 @@
-export type SettingsTab = "realtime" | "antigravity" | "local_models" | "permissions" | "general";
+export type SettingsTab = "realtime" | "antigravity" | "local_models" | "diagnostics" | "permissions" | "general";
 
 export interface O55TestState {
   tone: "info" | "success" | "error";
@@ -12,11 +12,15 @@ export const NAV_META: Record<SettingsTab, { label: string; subtitle: string }> 
   },
   antigravity: {
     label: "执行大脑 (VLM)",
-    subtitle: "配置后台视觉推理模型与 Antigravity ACP 账号",
+    subtitle: "配置后台视觉推理模型、按需截屏与 Antigravity ACP 账号",
   },
   local_models: {
     label: "本地模型 (GGUF)",
-    subtitle: "管理零 PyTorch 本地推理引擎与量化模型下载",
+    subtitle: "管理零 PyTorch 本地推理引擎与量化模型下载（含 MiniCPM-o 5.5）",
+  },
+  diagnostics: {
+    label: "诊断与扩展",
+    subtitle: "分段延迟遥测、AgentBus 事件总线、SQLite 记忆与 MCP / Coding Agent",
   },
   permissions: {
     label: "系统权限",

@@ -23,11 +23,19 @@ export type TaskEventKind =
 
 // -------------------- Electron -> Python --------------------
 
+export type ApprovalDecision = "allow_once" | "allow_session" | "deny";
+
 export interface UserIntentMessage {
-  type: "user_intent";
+  type: "user_intent" | "delegate_task";
   id: string;
   text: string;
   mode?: "fast" | "auto";
+  kind?: "cua" | "coding" | "mcp";
+  agent?: string;
+  workspace?: string;
+  useWorktree?: boolean;
+  traceId?: string;
+  callId?: string;
   timestamp: number;
 }
 
@@ -48,6 +56,21 @@ export interface ConfirmResponseMessage {
   type: "confirm_response";
   confirmId: string;
   approved: boolean;
+  decision?: ApprovalDecision;
+}
+
+export interface TelemetryReportMessage {
+  type: "telemetry_report";
+  traceId?: string;
+  provider?: string;
+  uplinkRms?: number;
+  outboxMs?: number;
+  ttfaMs?: number;
+  firstToolCallMs?: number;
+  contextUsageRatio?: number;
+  quietSkipped?: number;
+  rotations?: number;
+  preconnectReady?: boolean;
 }
 
 export interface SessionConfigMessage {
@@ -63,6 +86,9 @@ export interface SessionConfigMessage {
   dryRun?: boolean;
   frameStreamEnabled?: boolean;
   frameFps?: number;
+  screenshotMode?: "always" | "auto" | "off";
+  opsGroupEnabled?: boolean;
+  plannerPrewarmEnabled?: boolean;
 }
 
 export type ClientToSidecarMessage =
@@ -70,7 +96,9 @@ export type ClientToSidecarMessage =
   | SteerMessage
   | AbortMessage
   | ConfirmResponseMessage
+  | TelemetryReportMessage
   | SessionConfigMessage
+  | { type: "prewarm" }
   | { type: "ping"; timestamp?: number };
 
 // -------------------- Python -> Electron --------------------
@@ -102,6 +130,7 @@ export interface ConfirmRequestMessage {
   action: string;
   description: string;
   riskLevel: RiskLevel;
+  category?: string;
   target?: string | null;
   timestamp: number;
 }
@@ -284,6 +313,9 @@ export interface AppSettings {
   virtualCursor: boolean;
   safetyConfirmEnabled: boolean;
   dryRun: boolean;
+  screenshotMode: "always" | "auto" | "off";
+  opsGroupEnabled: boolean;
+  plannerPrewarmEnabled: boolean;
   // Foreground Realtime Voice
   realtimeProvider: RealtimeProviderId;
   realtimeEndpoint: string;
@@ -292,6 +324,10 @@ export interface AppSettings {
   realtimeVoice: string;
   sendScreenFramesToRealtime: boolean;
   frameFps: number;
+  voicePreconnectEnabled: boolean;
+  speculativeDelegationEnabled: boolean;
+  sessionRotationEnabled: boolean;
+  sessionRotationThreshold: number;
   // Local Model Downloads
   localModelSource: "modelscope" | "huggingface";
   localModelsDir: string;
@@ -363,6 +399,78 @@ export interface SidecarDevicePermissions {
   };
 }
 
+export interface DiagnosticsMetricsSnapshot {
+  foreground: {
+    provider: string;
+    uplinkRms: number;
+    outboxMs: number | null;
+    ttfaMs: number | null;
+    firstToolCallMs: number | null;
+    contextUsageRatio: number;
+    quietSkipped: number;
+    rotations: number;
+    preconnectReady: boolean;
+    updatedAt: number;
+  };
+  summary: Record<string, { count: number; avg: number; p50: number | null; p95: number | null }>;
+  recentTraces: Array<{
+    traceId: string;
+    taskId?: string | null;
+    intent: string;
+    route: string;
+    status: string;
+    startedAt: number;
+    finishedAt?: number | null;
+    metrics: Record<string, number>;
+  }>;
+  totalTracked: number;
+}
+
+export interface DiagnosticsBusSnapshot {
+  topology: {
+    topics: Array<{
+      topic: string;
+      totalCount: number;
+      ratePerMin: number;
+      publishers: Array<{ name: string; count: number; lastAt: number; lastSummary: string }>;
+      subscribers: Array<{ name: string; minPriority: number; subscribedAt: number }>;
+    }>;
+    droppedMaxHop: number;
+    auditSize: number;
+  };
+  messages: Array<{
+    id: string;
+    topic: string;
+    source: string;
+    taskId?: string | null;
+    verdict: string;
+    timestamp: number;
+    payload: Record<string, unknown>;
+  }>;
+  activeTasks: Array<{ taskId: string; goal: string; kind: string; status: string; summary: string }>;
+  recentTasks: Array<{ taskId: string; goal: string; kind: string; status: string; summary: string }>;
+}
+
+export interface ToolBridgeSnapshot {
+  mcpServers: Array<{
+    name: string;
+    command: string;
+    args: string[];
+    enabled: boolean;
+    description: string;
+    commandFound: boolean;
+  }>;
+  codingAgents: Array<{
+    id: string;
+    name: string;
+    binary: string;
+    installed: boolean;
+    path: string;
+    description: string;
+  }>;
+  activeCodingRuns: string[];
+}
+
 export interface ElectronBridgeAPI {
   getTheme: () => Promise<"dark" | "light">;
   onThemeChange: (cb: (theme: "dark" | "light") => void) => () => void;
@@ -388,8 +496,10 @@ export interface ElectronBridgeAPI {
   onCursorTarget: (cb: (target: CursorTargetMessage) => void) => () => void;
   openConfirmDialog: (req: ConfirmRequestMessage) => Promise<void>;
   onConfirmPayload: (cb: (req: ConfirmRequestMessage) => void) => () => void;
-  submitConfirmDecision: (confirmId: string, approved: boolean) => Promise<void>;
-  onConfirmDecision: (cb: (decision: { confirmId: string; approved: boolean }) => void) => () => void;
+  submitConfirmDecision: (confirmId: string, approved: boolean, decision?: ApprovalDecision) => Promise<void>;
+  onConfirmDecision: (
+    cb: (decision: { confirmId: string; approved: boolean; decision?: ApprovalDecision }) => void
+  ) => () => void;
   onHotkeyWake: (cb: () => void) => () => void;
   onHotkeyAbort: (cb: () => void) => () => void;
 }
@@ -405,6 +515,9 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   virtualCursor: true,
   safetyConfirmEnabled: true,
   dryRun: false,
+  screenshotMode: "always",
+  opsGroupEnabled: true,
+  plannerPrewarmEnabled: true,
   realtimeProvider: "minicpm_o_5_5",
   realtimeEndpoint: "https://api.modelbest.cn/v1",
   realtimeModel: "MiniCPM-o-5.5",
@@ -412,10 +525,14 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   realtimeVoice: "Cherry",
   sendScreenFramesToRealtime: true,
   frameFps: 1.0,
+  voicePreconnectEnabled: true,
+  speculativeDelegationEnabled: true,
+  sessionRotationEnabled: true,
+  sessionRotationThreshold: 0.8,
   localModelSource: "modelscope",
   localModelsDir: "",
   runtimeMirror: "auto",
-  activeLocalModelId: "minicpm-o-4.5",
+  activeLocalModelId: "minicpm-o-5.5",
   localOmniEndpoint: "ws://127.0.0.1:8790/v1/local-omni/ws",
   wakeHotkey: "CommandOrControl+Shift+Space",
   abortHotkey: "CommandOrControl+Shift+Escape",

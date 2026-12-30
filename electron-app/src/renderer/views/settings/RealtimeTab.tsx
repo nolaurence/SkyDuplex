@@ -231,6 +231,29 @@ export function RealtimeTab({
           checked={settings.sendScreenFramesToRealtime}
           onChange={(checked) => onUpdateSettings((p) => ({ ...p, sendScreenFramesToRealtime: checked }))}
         />
+
+        <Divider style={{ margin: "14px 0" }} />
+
+        <Space orientation="vertical" size={12} style={{ width: "100%" }}>
+          <SettingToggleRow
+            title="语音预连接（Preconnect）"
+            description="悬停悬浮条时提前完成 WebSocket 握手（不开麦克风，空闲 60s 自动释放），唤醒零延迟"
+            checked={settings.voicePreconnectEnabled}
+            onChange={(checked) => onUpdateSettings((p) => ({ ...p, voicePreconnectEnabled: checked }))}
+          />
+          <SettingToggleRow
+            title="推测性提前委派（Speculative Delegation）"
+            description="长指令中途短停顿（1.8s）或连续发言（3s）时提前预热 Planner 并识别安全第一步"
+            checked={settings.speculativeDelegationEnabled}
+            onChange={(checked) => onUpdateSettings((p) => ({ ...p, speculativeDelegationEnabled: checked }))}
+          />
+          <SettingToggleRow
+            title="无感会话轮转（Session Handoff）"
+            description="上下文逼近上限时自动从 SQLite 拉取摘要并预热新连接，在自然停顿无缝切换，突破单次会话时长限制"
+            checked={settings.sessionRotationEnabled}
+            onChange={(checked) => onUpdateSettings((p) => ({ ...p, sessionRotationEnabled: checked }))}
+          />
+        </Space>
       </Form>
     </Card>
   );

@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from "react";
-import type { ConfirmRequestMessage } from "../../shared/protocol";
+import type { ApprovalDecision, ConfirmRequestMessage } from "../../shared/protocol";
 import { MSBadge, MSButton, MSIcons } from "../components/MSComponents";
 
 export function ConfirmDialog() {
@@ -12,9 +12,10 @@ export function ConfirmDialog() {
     return () => unsub?.();
   }, []);
 
-  const decide = (approved: boolean) => {
+  const decide = (decision: ApprovalDecision) => {
     if (!req) return;
-    void window.skydiveBridge?.submitConfirmDecision(req.confirmId, approved);
+    const approved = decision !== "deny";
+    void window.skydiveBridge?.submitConfirmDecision(req.confirmId, approved, decision);
   };
 
   if (!req) {
@@ -75,6 +76,12 @@ export function ConfirmDialog() {
               <span style={{ color: "var(--ms-muted)" }}>拟执行动作：</span>
               <span className="ms-mono" style={{ color: "var(--ms-fg)" }}>{req.action}</span>
             </div>
+            {req.category && req.category !== "none" && (
+              <div>
+                <span style={{ color: "var(--ms-muted)" }}>风险类别：</span>
+                <span className="ms-mono" style={{ color: "var(--ms-fg)" }}>{req.category}</span>
+              </div>
+            )}
             {req.target && (
               <div>
                 <span style={{ color: "var(--ms-muted)" }}>目标窗口/位置：</span>
@@ -84,24 +91,31 @@ export function ConfirmDialog() {
           </div>
 
           <span className="ms-field-hint">
-            快捷键 Alt+Y 批准 / Alt+N 拒绝，也可直接语音说出「确认」或「取消」。
+            快捷键 Alt+Y 本次批准 / Alt+N 拒绝，也可直接语音说出「确认」「本会话都允许」或「取消」。
           </span>
         </div>
 
-        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8 }}>
+        <div style={{ display: "flex", justifyContent: "flex-end", gap: 8, flexWrap: "wrap" }}>
           <MSButton
             variant="secondary"
             icon={<MSIcons.Close size={13} />}
-            onClick={() => decide(false)}
+            onClick={() => decide("deny")}
           >
-            拒绝并取消 (Alt+N)
+            拒绝 (Alt+N)
+          </MSButton>
+          <MSButton
+            variant="secondary"
+            icon={<MSIcons.Shield size={13} />}
+            onClick={() => decide("allow_session")}
+          >
+            本会话允许此类
           </MSButton>
           <MSButton
             variant="primary"
             icon={<MSIcons.Check size={13} />}
-            onClick={() => decide(true)}
+            onClick={() => decide("allow_once")}
           >
-            确认继续执行 (Alt+Y)
+            仅本次允许 (Alt+Y)
           </MSButton>
         </div>
       </div>

@@ -224,7 +224,7 @@ if (!gotLock) {
         activeConfirmId = req.confirmId;
         windows?.openConfirmDialog(req);
       },
-      onConfirmDecide: (data: { confirmId: string; approved: boolean }) => {
+      onConfirmDecide: (data: { confirmId: string; approved: boolean; decision?: "allow_once" | "allow_session" | "deny" }) => {
         activeConfirmId = null;
         windows?.closeConfirmDialog();
         windows?.broadcast("confirm:decided", data);
