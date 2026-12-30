@@ -91,6 +91,8 @@ class SkyDiveRuntime:
         frame_provider: Callable[[int], ScreenFrame] | None = None,
         fresh_frame_provider: Callable[[int], ScreenFrame | Awaitable[ScreenFrame] | None] | None = None,
         ui_tree_provider: Callable[[ScreenFrame | None], str] | None = None,
+        tool_bridge: Any | None = None,
+        memory_store: Any | None = None,
     ):
         self.cfg = cfg or AppConfig()
         if history is not None:
@@ -119,6 +121,8 @@ class SkyDiveRuntime:
         self._frame_provider = frame_provider
         self._fresh_frame_provider = fresh_frame_provider
         self._ui_tree_provider = ui_tree_provider
+        self.tool_bridge = tool_bridge
+        self.memory_store = memory_store
 
         self._latest_frame: ScreenFrame | None = None
         self._initial_frame_recorded: bool = False
@@ -127,6 +131,7 @@ class SkyDiveRuntime:
             self.history,
             self.memory,
             enabled=self.cfg.context.restore_recent_memory,
+            memory_store=self.memory_store,
         )
 
         self._subscribers: set[asyncio.Queue[EngineEvent]] = set()
@@ -644,6 +649,7 @@ class SkyDiveRuntime:
                     early_partial=state.early_partial,
                     ephemeral_probe=turn.ephemeral_probe,
                     commit_ephemeral_user=commit_ephemeral_user,
+                    screenshot_omitted=turn.screenshot_omitted,
                 )
                 if outcome.cancelled:
                     state.final_status = "stopped"

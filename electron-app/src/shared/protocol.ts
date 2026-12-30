@@ -32,6 +32,9 @@ export interface UserIntentMessage {
   mode?: "fast" | "auto";
   kind?: "cua" | "coding" | "mcp";
   agent?: string;
+  server?: string;
+  tool?: string;
+  arguments?: Record<string, unknown>;
   workspace?: string;
   useWorktree?: boolean;
   traceId?: string;
@@ -469,6 +472,31 @@ export interface ToolBridgeSnapshot {
     description: string;
   }>;
   activeCodingRuns: string[];
+}
+
+export interface DiagnosticsRunEntry {
+  runId: string;
+  runDir: string;
+  startedAt: string;
+  endedAt: string;
+  durationS: number;
+  steps: number;
+  actions: number;
+  actionSuccessRate: number | null;
+  refHitRate: number | null;
+  staleRefs: number;
+  opsGroupCount: number;
+  screenshotOmittedSteps: number;
+  failures: number;
+  hasReport: boolean;
+}
+
+export interface DiagnosticsReplayResponse {
+  ok: boolean;
+  runId?: string;
+  reportPath?: string;
+  reportUrl?: string;
+  error?: string;
 }
 
 export interface ElectronBridgeAPI {

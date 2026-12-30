@@ -375,6 +375,9 @@ function SettingsWindowInner({ isDark }: { isDark: boolean }) {
             dpi_mode: nextSettings.dpiMode,
             safety_confirm_enabled: nextSettings.safetyConfirmEnabled,
             virtual_cursor: nextSettings.virtualCursor,
+            screenshot_mode: nextSettings.screenshotMode,
+            ops_group_enabled: nextSettings.opsGroupEnabled,
+            planner_prewarm_enabled: nextSettings.plannerPrewarmEnabled,
           }),
         });
       } catch {

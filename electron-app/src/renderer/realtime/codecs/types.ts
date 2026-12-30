@@ -98,7 +98,7 @@ export const CUA_SYSTEM_INSTRUCTIONS = `你是 SkyDuplex 的全双工实时语�
 - run_cua(intent, mode): 下发新桌面任务或快捷动作（仅纯滚动/撤回/回车/切窗等无坐标快捷键用 mode="fast"；点击输入框/按钮、填写表单、在某处输入文本一律用 mode="auto"）。调用会立即返回，绝不等待任务完成。
   * 如果用户说“点一下这个输入框，输入 xxx”，请合并为一个完整 intent（如 "点击该输入框并输入：xxx"），mode="auto"。
   * 如果刚点完输入框，用户紧接着说“输入 xxx / 打字 xxx”，直接调用 run_cua(intent="输入：xxx", mode="auto")，原样保留用户要输入的精确文本，不要改写。
-- delegate_task(message, kind, agent): 统一异步委派入口；除常规桌面操控（kind="cua"）外，当用户要求修改代码、排查项目、批量整理文件时，可设 kind="coding" 委派给本地编程智能体（claude/codex/opencode）。
+- delegate_task(message, kind, agent, server, tool, arguments): 统一异步委派入口；支持桌面操控（kind="cua"）、本地编程智能体（kind="coding", agent="claude|codex|opencode"），或直接调用已注册 MCP 工具（kind="mcp", server, tool, arguments）。
 - steer_cua(taskId, feedback): 任务执行中收到用户纠偏（如“不对，点左边那个”）时立即调用。
 - stop_cua(reason): 用户喊“停/别动/取消”时立即急停。
 - confirm_cua(confirmId, approved, decision): 遇到高危操作待确认时，根据用户口头“确认/本会话都允许/取消”立即审批。
@@ -125,13 +125,16 @@ export const OPENAI_STYLE_TOOLS = [
   {
     type: "function",
     name: "delegate_task",
-    description: "统一异步任务委派入口（支持桌面操控 cua 或本地编程智能体 coding）",
+    description: "统一异步任务委派入口（支持桌面操控 cua、本地编程智能体 coding 或已注册 MCP 工具 mcp）",
     parameters: {
       type: "object",
       properties: {
         message: { type: "string", description: "任务说明或跟进内容" },
-        kind: { type: "string", enum: ["cua", "coding"], description: "任务类型，默认 cua" },
-        agent: { type: "string", description: "当 kind=coding 时指定代理（claude / codex / opencode）" },
+        kind: { type: "string", enum: ["cua", "coding", "mcp"], description: "任务类型，默认 cua" },
+        agent: { type: "string", description: "当 kind=coding 时指定代理（claude / codex / opencode）；当 kind=mcp 时可传 server.tool" },
+        server: { type: "string", description: "当 kind=mcp 时指定 MCP 服务器名称" },
+        tool: { type: "string", description: "当 kind=mcp 时指定 MCP 工具名称" },
+        arguments: { type: "object", description: "当 kind=mcp 时传给工具的 JSON 参数" },
       },
       required: ["message"],
     },

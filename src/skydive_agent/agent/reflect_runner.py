@@ -10,6 +10,8 @@
 from __future__ import annotations
 
 import asyncio
+import json
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -169,12 +171,17 @@ async def run_reflect_tool_loop(
     max_tool_rounds = max(1, int(rt.cfg.agent.slow_max_tool_rounds))
     while decision.should_continue and tool_rounds < max_tool_rounds:
         recall_req = parse_recall_directive(decision.next_action_plan)
+        mcp_req = None
+        if recall_req is None and getattr(rt, "tool_bridge", None) is not None:
+            from ..sidecar.tool_bridge import parse_mcp_directive
+
+            mcp_req = parse_mcp_directive(decision.next_action_plan)
         bash_cmd = (
             parse_bash_directive(decision.next_action_plan)
-            if (recall_req is None and rt.cfg.agent.allow_slow_bash)
+            if (recall_req is None and mcp_req is None and rt.cfg.agent.allow_slow_bash)
             else None
         )
-        if recall_req is None and bash_cmd is None:
+        if recall_req is None and mcp_req is None and bash_cmd is None:
             break
         tool_rounds += 1
         if recall_req is not None:
@@ -189,6 +196,16 @@ async def run_reflect_tool_loop(
                 range_end=recall_req.get("range_end"),
             )
             rt.history.log_recall(recalled)
+            sqlite_note = ""
+            mem_store = getattr(rt, "memory_store", None)
+            if mem_store is not None and hasattr(mem_store, "build_planner_memory_context"):
+                try:
+                    sqlite_note = mem_store.build_planner_memory_context(
+                        recall_req.get("keyword") or goal,
+                        limit=6,
+                    )
+                except Exception:
+                    sqlite_note = ""
             await rt._emit(
                 "history.recalled",
                 step=step,
@@ -196,6 +213,7 @@ async def run_reflect_tool_loop(
                 keyword=recalled.keyword,
                 matched_lines=recalled.total_matched_lines,
                 attached_frames=len(recalled.frames),
+                sqlite_hits=bool(sqlite_note),
             )
             report = await rt.reflector.evaluate_with_recall(
                 goal=goal,
@@ -204,6 +222,55 @@ async def run_reflect_tool_loop(
                 recalled=recalled,
                 history_path=str(rt.history.history_path),
                 recall_index=tool_rounds,
+                sqlite_memory_note=sqlite_note,
+            )
+        elif mcp_req is not None:
+            t_mcp0 = time.perf_counter()
+            action = mcp_req["action"]
+            await rt._emit(
+                "mcp.started",
+                step=step,
+                action=action,
+                server=mcp_req.get("server"),
+                tool=mcp_req.get("tool"),
+            )
+            try:
+                if action == "list":
+                    if mcp_req.get("server"):
+                        tools = await rt.tool_bridge.list_mcp_tools(mcp_req["server"], timeout_s=10.0)
+                        mcp_text = json.dumps({"server": mcp_req["server"], "tools": tools}, ensure_ascii=False)[:4000]
+                    else:
+                        tools = await rt.tool_bridge.list_all_mcp_tools(timeout_s=10.0)
+                        mcp_text = json.dumps({"tools": tools}, ensure_ascii=False)[:4000]
+                    mcp_ok = True
+                else:
+                    res = await rt.tool_bridge.call_mcp_tool(
+                        mcp_req["server"],
+                        mcp_req["tool"],
+                        mcp_req.get("arguments") or {},
+                        timeout_s=30.0,
+                    )
+                    mcp_text = json.dumps(res, ensure_ascii=False)[:4000]
+                    mcp_ok = True
+            except Exception as exc:
+                mcp_text = f"MCP call failed: {exc}"
+                mcp_ok = False
+            mcp_elapsed = (time.perf_counter() - t_mcp0) * 1000.0
+            await rt._emit(
+                "mcp.result",
+                step=step,
+                action=action,
+                server=mcp_req.get("server"),
+                tool=mcp_req.get("tool"),
+                ok=mcp_ok,
+                elapsed_ms=round(mcp_elapsed, 1),
+            )
+            report = await rt.reflector.evaluate_with_mcp(
+                goal=goal,
+                step=step,
+                memory=rt.memory,
+                mcp_summary=mcp_text,
+                tool_index=tool_rounds,
             )
         else:
             assert bash_cmd is not None
@@ -392,6 +459,11 @@ async def run_reflection_phase(
         )
         if post_frame is not None:
             rt._active_ui_refs = reflect_ui_refs
+        mcp_tools_note = (
+            rt.tool_bridge.format_mcp_tools_summary()
+            if getattr(rt, "tool_bridge", None) is not None
+            else ""
+        )
         report = await rt.reflector.evaluate(
             goal=goal,
             step=step,
@@ -405,6 +477,7 @@ async def run_reflection_phase(
             session_index=rt.history.session_index(),
             coord_space=rt.cfg.agent.coord_space,
             ui_elements_note=reflect_ui_note,
+            mcp_tools_note=mcp_tools_note,
         )
         log_eviction_if_needed(rt.history, rt.memory, report.evicted_before_call)
 

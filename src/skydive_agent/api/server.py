@@ -18,6 +18,7 @@ import os
 import re
 import signal
 from contextlib import asynccontextmanager
+from pathlib import Path
 from typing import Any
 
 from starlette.applications import Starlette
@@ -191,6 +192,10 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
     memory_store = ForegroundMemoryStore(os.path.join(rt.cfg.context.runs_dir, "foreground_memory.sqlite3"))
     latency_tracker = LatencyTracker()
     tool_bridge = ExternalToolBridge()
+    if getattr(rt, "tool_bridge", None) is None:
+        rt.tool_bridge = tool_bridge
+    if getattr(rt, "memory_store", None) is None:
+        rt.memory_store = memory_store
     shared_approval_gate = ApprovalGate(default_timeout_s=rt.cfg.agent.safety_confirm_timeout_s)
     active_sidecars: set[SidecarSession] = set()
 
@@ -201,6 +206,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         try:
             yield
         finally:
+            await tool_bridge.aclose()
             memory_store.close()
             await auth_manager.aclose()
             await model_manager.aclose()
@@ -244,6 +250,9 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                     "safety_confirm_timeout_s": rt.cfg.agent.safety_confirm_timeout_s,
                     "dry_run": rt.cfg.agent.dry_run,
                     "virtual_cursor": bool(rt.cfg.agent.virtual_cursor),
+                    "screenshot_mode": rt.cfg.agent.screenshot_mode,
+                    "ops_group_enabled": bool(rt.cfg.agent.ops_group_enabled),
+                    "planner_prewarm_enabled": bool(rt.cfg.agent.planner_prewarm_enabled),
                 },
                 "asr": {
                     "mode": rt.cfg.asr.mode,
@@ -297,9 +306,19 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         if "api_key" not in asr_in and isinstance(asr_in.get("token"), str):
             asr_in["api_key"] = asr_in["token"]
 
+        agent_in = dict(body.get("agent")) if isinstance(body.get("agent"), dict) else {}
         vcur_in = body.get("virtual_cursor")
-        if vcur_in is None and isinstance(body.get("agent"), dict):
-            vcur_in = body["agent"].get("virtual_cursor")
+        if vcur_in is None:
+            vcur_in = agent_in.get("virtual_cursor")
+        screenshot_mode_in = body.get("screenshot_mode")
+        if screenshot_mode_in is None:
+            screenshot_mode_in = agent_in.get("screenshot_mode")
+        ops_group_in = body.get("ops_group_enabled")
+        if ops_group_in is None:
+            ops_group_in = agent_in.get("ops_group_enabled")
+        planner_prewarm_in = body.get("planner_prewarm_enabled")
+        if planner_prewarm_in is None:
+            planner_prewarm_in = agent_in.get("planner_prewarm_enabled")
 
         cap_in = dict(body.get("capture")) if isinstance(body.get("capture"), dict) else {}
         if "max_edge" not in cap_in and body.get("watch_max_edge") is not None:
@@ -311,6 +330,14 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         for r in all_rts:
             if isinstance(vcur_in, bool):
                 r.cfg.agent.virtual_cursor = vcur_in
+            if isinstance(screenshot_mode_in, str):
+                sm_norm = screenshot_mode_in.strip().lower()
+                if sm_norm in ("always", "auto", "off"):
+                    r.cfg.agent.screenshot_mode = sm_norm
+            if isinstance(ops_group_in, bool):
+                r.cfg.agent.ops_group_enabled = ops_group_in
+            if isinstance(planner_prewarm_in, bool):
+                r.cfg.agent.planner_prewarm_enabled = planner_prewarm_in
             if cap_in.get("max_edge") is not None:
                 try:
                     r.cfg.agent.watch_max_edge = max(640, min(3840, int(cap_in["max_edge"])))
@@ -580,6 +607,105 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             }
         )
 
+    async def diagnostics_runs_list(req: Request) -> JSONResponse:
+        from ..diagnostics.loader import discover_run_dirs, load_run
+
+        limit = max(1, min(50, int(req.query_params.get("limit", "15") or 15)))
+        runs_root = Path(rt.cfg.context.runs_dir).expanduser().resolve()
+        if not runs_root.exists():
+            return JSONResponse({"runsRoot": str(runs_root), "runs": []})
+        try:
+            _is_batch, dirs = discover_run_dirs(runs_root)
+        except Exception:
+            dirs = []
+        dirs.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0, reverse=True)
+        out: list[dict[str, Any]] = []
+        for d in dirs[:limit]:
+            try:
+                loaded = await asyncio.to_thread(load_run, d)
+                s = loaded.summary
+                if s is None:
+                    continue
+                out.append(
+                    {
+                        "runId": s.session_id,
+                        "runDir": s.run_dir,
+                        "startedAt": s.started_at,
+                        "endedAt": s.ended_at,
+                        "durationS": s.duration_s,
+                        "steps": s.step_count,
+                        "actions": s.action_total,
+                        "actionSuccessRate": s.action_success_rate,
+                        "refHitRate": s.uia_refs.ref_hit_rate,
+                        "staleRefs": s.uia_refs.stale_ref_count,
+                        "opsGroupCount": s.ops_group_count,
+                        "screenshotOmittedSteps": s.screenshot_omitted_steps,
+                        "failures": s.failures.total_failures,
+                        "hasReport": (d / "diagnostics_report.html").is_file(),
+                    }
+                )
+            except Exception:
+                continue
+        return JSONResponse({"runsRoot": str(runs_root), "runs": out})
+
+    async def diagnostics_replay_generate(req: Request) -> JSONResponse:
+        from ..diagnostics.html_report import write_run_report
+        from ..diagnostics.loader import discover_run_dirs, load_run
+
+        body: dict[str, Any] = {}
+        try:
+            raw = await req.body()
+            if raw:
+                body = json.loads(raw)
+        except Exception:
+            body = {}
+        runs_root = Path(rt.cfg.context.runs_dir).expanduser().resolve()
+        req_run_id = str(body.get("runId") or "").strip()
+        embed_images = bool(body.get("embedImages", True))
+
+        target_dir: Path | None = None
+        if req_run_id:
+            cand = (runs_root / Path(req_run_id).name).resolve()
+            if cand.is_dir() and runs_root in cand.parents:
+                target_dir = cand
+        else:
+            if runs_root.exists():
+                try:
+                    _is_batch, dirs = discover_run_dirs(runs_root)
+                except Exception:
+                    dirs = []
+                dirs.sort(key=lambda p: p.stat().st_mtime if p.exists() else 0.0, reverse=True)
+                for d in dirs:
+                    if (d / "events.jsonl").is_file() or (d / "history.txt").is_file():
+                        target_dir = d
+                        break
+                if target_dir is None and dirs:
+                    target_dir = dirs[0]
+
+        if target_dir is None:
+            return JSONResponse({"ok": False, "error": "未找到可回放的 runs/ 会话目录"}, status_code=404)
+
+        loaded = await asyncio.to_thread(load_run, target_dir)
+        out_html = target_dir / "diagnostics_report.html"
+        await asyncio.to_thread(write_run_report, loaded, out_html, embed_images=embed_images)
+        return JSONResponse(
+            {
+                "ok": True,
+                "runId": loaded.run_id,
+                "reportPath": str(out_html),
+                "reportUrl": f"/v1/diagnostics/report/{loaded.run_id}",
+                "summary": loaded.summary.to_dict() if loaded.summary else None,
+            }
+        )
+
+    async def diagnostics_report_get(req: Request) -> Response:
+        run_id = Path(req.path_params.get("run_id", "")).name
+        runs_root = Path(rt.cfg.context.runs_dir).expanduser().resolve()
+        report_file = (runs_root / run_id / "diagnostics_report.html").resolve()
+        if not report_file.is_file() or runs_root not in report_file.parents:
+            return JSONResponse({"ok": False, "error": "report not found"}, status_code=404)
+        return HTMLResponse(report_file.read_text(encoding="utf-8", errors="replace"))
+
     async def memory_handoff_get(req: Request) -> JSONResponse:
         sid = _extract_session_id(req)
         active_tasks: list[dict[str, Any]] = []
@@ -633,6 +759,9 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
                     command=str(body.get("command") or ""),
                     args=[str(a) for a in (body.get("args") or [])],
                     env={str(k): str(v) for k, v in (body.get("env") or {}).items()},
+                    url=str(body.get("url") or ""),
+                    transport=str(body.get("transport") or ""),
+                    headers={str(k): str(v) for k, v in (body.get("headers") or {}).items()},
                     enabled=bool(body.get("enabled", True)),
                     description=str(body.get("description") or ""),
                 )
@@ -1119,6 +1248,9 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             Route("/v1/diagnostics/metrics", diagnostics_metrics_get, methods=["GET"]),
             Route("/v1/diagnostics/metrics", diagnostics_metrics_post, methods=["POST"]),
             Route("/v1/diagnostics/bus", diagnostics_bus_get, methods=["GET"]),
+            Route("/v1/diagnostics/runs", diagnostics_runs_list, methods=["GET"]),
+            Route("/v1/diagnostics/replay", diagnostics_replay_generate, methods=["POST"]),
+            Route("/v1/diagnostics/report/{run_id}", diagnostics_report_get, methods=["GET"]),
             Route("/v1/memory/handoff", memory_handoff_get, methods=["GET"]),
             Route("/v1/memory/search", memory_search_get, methods=["GET"]),
             Route("/v1/memory/turn", memory_turn_post, methods=["POST"]),

@@ -208,3 +208,33 @@ jobs:
         run: |
           python skydive-arena/build.py
           python skydive-arena/check.py skydive-arena/index.html SkyDive-Arena.html
+
+  electron-app:
+    name: Electron App Typecheck, Vitest & Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Set up Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: electron-app/package-lock.json
+
+      - name: Install dependencies
+        working-directory: electron-app
+        run: npm ci
+
+      - name: Typecheck renderer and main process
+        working-directory: electron-app
+        run: npx tsc --noEmit
+
+      - name: Run Electron Vitest suite
+        working-directory: electron-app
+        run: npx vitest run
+
+      - name: Build Electron main and renderer bundles
+        working-directory: electron-app
+        run: npm run build

@@ -4,6 +4,8 @@ import type {
   ClientToSidecarMessage,
   DiagnosticsBusSnapshot,
   DiagnosticsMetricsSnapshot,
+  DiagnosticsReplayResponse,
+  DiagnosticsRunEntry,
   LocalModelsResponse,
   SidecarDevicePermissions,
   SidecarToClientMessage,
@@ -135,7 +137,15 @@ export class SidecarClient {
     text: string,
     mode: "fast" | "auto" = "auto",
     id?: string,
-    extra?: { kind?: "cua" | "coding" | "mcp"; agent?: string; callId?: string; traceId?: string }
+    extra?: {
+      kind?: "cua" | "coding" | "mcp";
+      agent?: string;
+      server?: string;
+      tool?: string;
+      arguments?: Record<string, unknown>;
+      callId?: string;
+      traceId?: string;
+    }
   ): string {
     const taskId = id || `task_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     this.send({
@@ -145,6 +155,9 @@ export class SidecarClient {
       mode,
       kind: extra?.kind,
       agent: extra?.agent,
+      server: extra?.server,
+      tool: extra?.tool,
+      arguments: extra?.arguments,
       callId: extra?.callId,
       traceId: extra?.traceId,
       timestamp: Date.now(),
@@ -342,6 +355,25 @@ export class SidecarClient {
     const resp = await fetch(`${this.baseUrl}/v1/diagnostics/bus?limit=${limit}`);
     if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
     return (await resp.json()) as DiagnosticsBusSnapshot;
+  }
+
+  async getDiagnosticsRuns(limit = 12): Promise<{ runsRoot: string; runs: DiagnosticsRunEntry[] }> {
+    const resp = await fetch(`${this.baseUrl}/v1/diagnostics/runs?limit=${limit}`);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return (await resp.json()) as { runsRoot: string; runs: DiagnosticsRunEntry[] };
+  }
+
+  async generateDiagnosticsReplay(runId?: string): Promise<DiagnosticsReplayResponse> {
+    const resp = await fetch(`${this.baseUrl}/v1/diagnostics/replay`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(runId ? { runId } : {}),
+    });
+    return (await resp.json()) as DiagnosticsReplayResponse;
+  }
+
+  resolveSidecarHttpUrl(path: string): string {
+    return `${this.baseUrl.replace(/\/+$/, "")}${path.startsWith("/") ? path : `/${path}`}`;
   }
 
   async searchForegroundMemory(query: string, limit = 8): Promise<{

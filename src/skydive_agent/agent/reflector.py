@@ -97,6 +97,7 @@ class PostActionReflector:
         frame_warning: str = "",
         coord_space: str = "pixel",
         ui_elements_note: str = "",
+        mcp_tools_note: str = "",
     ) -> ReflectionReport:
         executed = "\n".join(
             f"- [{format_ts(r.finished_at)}] {r.command.raw} -> {'ok' if r.ok else 'error: ' + (r.error or 'unknown')}"
@@ -121,6 +122,8 @@ class PostActionReflector:
             frame_note = f"{frame_note}\n{ui_elements_note.strip()}"
         if frame_warning:
             frame_note = f"{frame_note}\n{frame_warning.strip()}"
+        if mcp_tools_note:
+            frame_note = f"{frame_note}\n{mcp_tools_note.strip()}"
         if session_index:
             bounds_note = (
                 f"\n{session_index}\n"
@@ -171,16 +174,23 @@ class PostActionReflector:
         recalled: HistoryRecallResult,
         history_path: str,
         recall_index: int = 1,
+        sqlite_memory_note: str = "",
     ) -> ReflectionReport:
         """Feed recalled past actions AND screenshots from a requested interval back to the slow model."""
+        sqlite_block = (
+            f"\n[PERSISTENT SQLITE MEMORY & USER PROFILE]\n{sqlite_memory_note.strip()}\n"
+            if sqlite_memory_note.strip()
+            else ""
+        )
         recall_prompt = (
             f"[MODE: LOW_THINK_REFLECT]\n"
             f"Timestamp: {format_ts()}\n"
             f"Goal: {goal}\n"
             f"[RECALLED HISTORY FROM {history_path}]\n"
             f"{recalled.format_text()}\n"
+            f"{sqlite_block}"
             "Use the recalled operations and attached historical screenshots above to decide the actual task status, "
-            "run another `recall_history ...` / `run_bash ...` if needed, or emit a concrete next_action_plan. "
+            "run another `recall_history ...` / `run_bash ...` / `mcp_call ...` if needed, or emit a concrete next_action_plan. "
             "Keep reasoning concise and emit strict JSON immediately with exact keys: task_completed, should_continue, next_action_plan."
         )
         primary = recalled.frames[0] if recalled.frames else None
@@ -191,6 +201,34 @@ class PostActionReflector:
             frame=primary,
             extra_frames=extras,
             tag_prefix=f"reflect_recall_{recall_index}_step_{step}",
+        )
+
+    async def evaluate_with_mcp(
+        self,
+        *,
+        goal: str,
+        step: int,
+        memory: SharedKVCacheMemory32K,
+        mcp_summary: str,
+        tool_index: int = 1,
+    ) -> ReflectionReport:
+        """Feed MCP tool discovery or call result back into the shared append-only memory."""
+        mcp_prompt = (
+            f"[MODE: LOW_THINK_REFLECT]\n"
+            f"Timestamp: {format_ts()}\n"
+            f"Goal: {goal}\n"
+            f"[MCP TOOL RESULT]\n"
+            f"{mcp_summary}\n"
+            "Use the MCP tool output above to decide whether the goal is now complete, invoke another `mcp_call ...` / `run_bash ...` / `recall_history ...`, "
+            "or provide the next concrete action plan (including `say \"...\"` if the user needs the result shown on screen). "
+            "Return strict JSON with exact keys: task_completed, should_continue, next_action_plan."
+        )
+        return await self._run_reflect_turn(
+            prompt=mcp_prompt,
+            memory=memory,
+            frame=None,
+            extra_frames=None,
+            tag_prefix=f"reflect_mcp_{tool_index}_step_{step}",
         )
 
     async def evaluate_with_bash(
