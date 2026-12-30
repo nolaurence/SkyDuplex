@@ -72,6 +72,9 @@ class LLMConfig:
     timeout_s: float = 60.0
     action_max_tokens: int = 768
     reflect_max_tokens: int = 2048
+    action_temperature: float | None = 0.1
+    reflect_temperature: float | None = 0.2
+    fast_reasoning_effort: str = "none"
     reflect_reasoning_effort: str = "low"
     reflect_effort_int: int | None = 25
 
@@ -114,6 +117,11 @@ class ContextConfig:
     persistent_desktop_memory: bool = True
     desktop_memory_id: str = "desktop"
     restore_recent_memory: bool = True
+    # Bounded on-disk screenshot retention for 7x24 sessions (`frames/`); 0 disables a dimension.
+    frame_retention_max_files: int = 4000
+    frame_retention_max_bytes: int = 1073741824  # 1 GiB
+    frame_retention_max_age_hours: float = 0.0  # 0 = no age-based expiry
+    frame_retention_min_keep: int = 64  # newest frames always retained
 
 
 @dataclass

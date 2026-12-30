@@ -358,6 +358,9 @@ class RunDiagnosticsSummary:
     recall_count: int = 0
     eviction_count: int = 0
     interrupted_count: int = 0
+    ops_group_count: int = 0
+    ops_group_substeps: int = 0
+    screenshot_omitted_steps: int = 0
     corrupt_line_count: int = 0
     verb_counts: dict[str, int] = field(default_factory=dict)
     ttft: LatencyStats = field(default_factory=LatencyStats)

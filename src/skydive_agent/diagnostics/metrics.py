@@ -255,13 +255,16 @@ def compute_run_summary(loaded: LoadedRun, *, fallback_started_at: str = "") -> 
     reflect_hit_rates: list[float] = []
     reflect_points: list[ReflectionPoint] = []
 
-    # Bash / Recall / Eviction / Interrupted
+    # Bash / Recall / Eviction / Interrupted / Arch upgrades
     bash_count = 0
     bash_failed = 0
     bash_blocked = 0
     recall_count = 0
     eviction_count = 0
     interrupted_count = 0
+    ops_group_count = 0
+    ops_group_substeps = 0
+    screenshot_omitted_steps = 0
 
     failure_incidents: list[FailureIncident] = []
     loop_flagged = _detect_loop_step_indices(steps)
@@ -271,6 +274,11 @@ def compute_run_summary(loaded: LoadedRun, *, fallback_started_at: str = "") -> 
 
         if st.kind == "fast_action":
             fast_action_steps += 1
+            if st.metadata.get("ops_group"):
+                ops_group_count += 1
+                ops_group_substeps += int(st.metadata.get("ops_group_substeps") or len(st.actions))
+            if st.metadata.get("screenshot_omitted"):
+                screenshot_omitted_steps += 1
             if st.ttft_ms is not None and st.ttft_ms >= 0:
                 ttft_values.append(st.ttft_ms)
 
@@ -540,6 +548,9 @@ def compute_run_summary(loaded: LoadedRun, *, fallback_started_at: str = "") -> 
         recall_count=recall_count,
         eviction_count=eviction_count,
         interrupted_count=interrupted_count,
+        ops_group_count=ops_group_count,
+        ops_group_substeps=ops_group_substeps,
+        screenshot_omitted_steps=screenshot_omitted_steps,
         corrupt_line_count=loaded.corrupt_line_count,
         verb_counts=dict(verb_counter.most_common()),
         ttft=compute_latency_stats(ttft_values),

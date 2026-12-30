@@ -26,6 +26,43 @@ _SECRET_RE = re.compile(
     r"(?:sk-[a-zA-Z0-9_-]{12,}|api[_-]?key\s*[:=]\s*\S+|password\s*[:=]\s*\S+|bearer\s+[a-zA-Z0-9._-]{12,})",
     re.IGNORECASE,
 )
+_BROWSER_PREF_RE = re.compile(
+    r"(?:常用|平时用|默认(?:用|浏览器(?:是|用))?|喜欢用|prefer(?:red)?\s+browser(?:\s+is)?|use)\s*"
+    r"(Chrome|Edge|Firefox|Safari|Arc|Brave|Chromium)\b",
+    re.IGNORECASE,
+)
+_EDITOR_PREF_RE = re.compile(
+    r"(?:常用|平时用|默认(?:用|编辑器(?:是|用))?|喜欢用|prefer(?:red)?\s+editor(?:\s+is)?)\s*"
+    r"(VS\s*Code|VSCode|Cursor|PyCharm|IntelliJ|WebStorm|Neovim|Vim|Zed|Sublime)",
+    re.IGNORECASE,
+)
+_WORKSPACE_PREF_RE = re.compile(
+    r"(?:项目目录|工作目录|代码目录|workspace|repo\s*dir)\s*(?:是|在|为|:|：|=|\bis\b)\s*([A-Za-z]:\\[^\s，。,;；\"']+|(?:~/|/)[^\s，。,;；\"']+)",
+    re.IGNORECASE,
+)
+
+
+def extract_profile_facts(text: str) -> dict[str, str]:
+    """Extract explicit, non-sensitive user preferences from a user utterance for L1 profile memory."""
+    clean = _sanitize_memory_text(text, 600)
+    if not clean or "[REDACTED]" in clean:
+        return {}
+    facts: dict[str, str] = {}
+    if m := _BROWSER_PREF_RE.search(clean):
+        facts["preferred_browser"] = m.group(1).strip()
+    if m := _EDITOR_PREF_RE.search(clean):
+        ed = m.group(1).strip()
+        facts["preferred_editor"] = "VS Code" if ed.lower().replace(" ", "") == "vscode" else ed
+    if m := _WORKSPACE_PREF_RE.search(clean):
+        facts["workspace_dir"] = m.group(1).strip().rstrip("\\/")
+    low = clean.lower()
+    if any(k in clean for k in ("回复尽量简短", "简洁一点", "简短回复")) or "be concise" in low:
+        facts["reply_style"] = "concise"
+    elif any(k in clean for k in ("用英文回复", "英文回答")) or "reply in english" in low:
+        facts["reply_language"] = "en"
+    elif any(k in clean for k in ("用中文回复", "中文回答")) or "reply in chinese" in low:
+        facts["reply_language"] = "zh"
+    return facts
 
 
 def _now_ms() -> int:
@@ -177,6 +214,13 @@ class ForegroundMemoryStore:
                     "INSERT INTO summaries(session_id, title, content, source_turn_ids, created_at) VALUES(?, ?, ?, ?, ?)",
                     (session_id or "default", title, "\n".join(lines)[:1200], json.dumps(tids), now),
                 )
+            if (role or "user") == "user":
+                for pk, pv in extract_profile_facts(clean_text).items():
+                    self._conn.execute(
+                        "INSERT INTO profile(key, value, updated_at) VALUES(?, ?, ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                        (pk[:64], _sanitize_memory_text(pv, 300), now),
+                    )
             self._conn.commit()
             return row_id
 
@@ -314,6 +358,35 @@ class ForegroundMemoryStore:
                 scored.append((score, {**item, "score": round(score, 4)}))
         scored.sort(key=lambda pair: (pair[0], pair[1]["createdAt"]), reverse=True)
         return [item for _, item in scored[: max(1, min(30, int(limit)))]]
+
+    def build_planner_memory_context(
+        self,
+        query: str = "",
+        *,
+        limit: int = 6,
+        max_chars: int = 1200,
+    ) -> str:
+        """Build a compact SQLite profile + search + recent-receipt context block for System 2 planner recall."""
+        profile = self.get_profile()
+        hits = self.search(query, limit=limit) if (query or "").strip() else []
+        receipts = self.recent_receipts(limit=4)
+        if not profile and not hits and not receipts:
+            return ""
+        parts: list[str] = []
+        if profile:
+            prof_str = "; ".join(f"{k}={v}" for k, v in list(profile.items())[:10])
+            parts.append(f"User Profile: {prof_str}")
+        if hits:
+            parts.append(
+                "Matched Persistent Memory:\n"
+                + "\n".join(f"- [{h['source']}] {h['title']}: {h['text'][:160]}" for h in hits[:limit])
+            )
+        if receipts:
+            parts.append(
+                "Recent Task Receipts:\n"
+                + "\n".join(f"- [{r['outcome']}] {r['goal']} -> {r['summary'][:120]}" for r in receipts)
+            )
+        return "\n".join(parts)[: max(240, int(max_chars))]
 
     def build_handoff_payload(
         self,

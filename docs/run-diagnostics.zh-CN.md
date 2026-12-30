@@ -121,3 +121,25 @@ index_path, report_paths = write_batch_reports(runs, batch, "out/batch")
 - `Space`：开始 / 暂停时间轴自动回放
 - `B`：在**操作前截屏**与**操作后截屏**之间快速切换对比
 - 点击反思趋势图柱子、STALE_REF 明细行或失败归因表中的**定位/跳转**按钮，均可自动复位筛选并精准滚动至对应时间轴步骤。
+
+---
+
+## CUA A/B 回归基准与实时诊断面板联动
+
+### 1. 运行内置 CUA A/B 基准矩阵
+
+对比 `baseline`（`screenshot=always`、无 `ops_group`、纯坐标）与 `optimized`（`screenshot=auto`、启用 `ops_group`、`@eN` 控件引用）在 VLM 往返次数、截屏上传节省率与步数上的量化收益：
+
+```bash
+python -m skydive_agent.diagnostics benchmark -o benchmark_report.html --json benchmark_metrics.json
+```
+
+### 2. 直接对比两次真实 `runs/` 会话
+
+```bash
+python -m skydive_agent.diagnostics benchmark --compare runs/run_a runs/run_b
+```
+
+### 3. Electron「诊断与扩展」一键回放
+
+在设置页的「诊断与扩展」Tab 中，可直接查看最近 `runs/` 会话列表（含 `ops_group` 批处理组数、`screenshot=auto` 省截屏步数与失败计数），点击「生成并打开最新回放」即可自动调用 `POST /v1/diagnostics/replay` 并在浏览器中打开交互式 HTML 回放报告。

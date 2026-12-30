@@ -7,6 +7,12 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
+from .benchmark import (
+    compare_run_dirs,
+    format_benchmark_report_text,
+    run_cua_benchmark,
+    write_benchmark_html,
+)
 from .html_report import write_batch_reports, write_run_report
 from .loader import discover_run_dirs, load_run
 from .metrics import compute_batch_summary
@@ -53,6 +59,11 @@ def format_run_summary_text(summary: RunDiagnosticsSummary) -> str:
         f"Token 效率 : Reasoning Tokens 总计 {ref.total_reasoning_tokens}（均值 {ref.mean_reasoning_tokens if ref.mean_reasoning_tokens is not None else '—'}）| Prompt 缓存命中率 {_fmt_pct(ref.cache_hit_rate)}",
         f"Bash/记忆  : Bash {summary.bash_count} 次（失败 {summary.bash_failed_count} / 拦截 {summary.bash_blocked_count}）| 回忆 {summary.recall_count} 次 | 淘汰 {summary.eviction_count} 次 | 中断 {summary.interrupted_count} 次",
     ]
+    if summary.ops_group_count or summary.screenshot_omitted_steps:
+        lines.append(
+            f"提速优化   : ops_group {summary.ops_group_count} 组（含 {summary.ops_group_substeps} 子步）| "
+            f"screenshot=auto/off 省截屏 {summary.screenshot_omitted_steps} 步"
+        )
     if ref.buckets and lat.count > 0:
         b_str = " | ".join(f"{b.label}:{b.count}" for b in ref.buckets)
         lines.append(f"反思分桶   : {b_str}")
@@ -164,15 +175,29 @@ def build_parser() -> argparse.ArgumentParser:
         help="解析会话日志并生成离线自包含 HTML 诊断回放报告或终端摘要",
     )
     _add_report_arguments(rep)
+
+    bench = sub.add_parser(
+        "benchmark",
+        help="运行离线 CUA A/B 回归基准（baseline vs optimized），或对比两个 runs/ 目录",
+    )
+    bench.add_argument(
+        "--compare",
+        nargs=2,
+        metavar=("RUN_A", "RUN_B"),
+        default=None,
+        help="直接对两个真实 runs/ 目录做 A/B 指标对比",
+    )
+    bench.add_argument("-o", "--output", default=None, help="可选：输出自包含 HTML 基准对比报告路径")
+    bench.add_argument("--json", dest="json_path", default=None, help="可选：导出 JSON 基准报告路径")
     return parser
 
 
 def _normalize_argv(argv: Sequence[str]) -> list[str]:
-    """兼容直接传递路径（如 `python -m skydive_agent.diagnostics runs/sc_xxx`）与显式 `report` 子命令。"""
+    """兼容直接传递路径（如 `python -m skydive_agent.diagnostics runs/sc_xxx`）与显式子命令。"""
     args_list = list(argv)
     if not args_list:
         return args_list
-    if args_list[0] in ("-h", "--help", "report"):
+    if args_list[0] in ("-h", "--help", "report", "benchmark"):
         return args_list
     return ["report", *args_list]
 
@@ -193,6 +218,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
 
     args = parser.parse_args(_normalize_argv(raw_argv))
+    if args.subcommand == "benchmark":
+        if args.compare:
+            diff = compare_run_dirs(args.compare[0], args.compare[1])
+            print(json.dumps(diff, ensure_ascii=False, indent=2))
+            if args.json_path:
+                jp = Path(args.json_path).expanduser().resolve()
+                jp.parent.mkdir(parents=True, exist_ok=True)
+                jp.write_text(json.dumps(diff, ensure_ascii=False, indent=2), encoding="utf-8")
+            return 0
+        report = run_cua_benchmark()
+        print(format_benchmark_report_text(report))
+        if args.json_path:
+            jp = Path(args.json_path).expanduser().resolve()
+            jp.parent.mkdir(parents=True, exist_ok=True)
+            jp.write_text(json.dumps(report.to_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
+        if args.output:
+            out_p = write_benchmark_html(report, args.output)
+            print(f"\n[已生成基准 HTML 报告] {out_p}")
+        return 0
+
     if args.subcommand != "report":
         parser.print_help()
         return 2

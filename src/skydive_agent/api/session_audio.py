@@ -17,7 +17,9 @@ from ..actions.parser import match_instant_partial_prep
 
 # 语音识别常见填充词/背景噪声短词表
 VOICE_FILLERS: set[str] = {
-    "嗯", "啊", "呃", "哦", "唉", "喂", "うん", "ん", "あ",
+    "嗯", "啊", "呃", "哦", "唉", "喂",
+    "うん", "ん", "あ", "あー", "ああ", "えー", "ええ", "えっと", "えーと", "うーん", "あの", "はい",
+    "음", "어", "아", "응", "흠", "그", "네", "예",
     "uh", "um", "hm", "hmm", "ah", "oh", "okay", "ok", "yeah", "yep", "yes", "no", "can", "too", "p", "a", "i",
 }
 
@@ -27,7 +29,8 @@ INCOMPLETE_PARTIAL_PREFIXES: set[str] = {
     "帮我", "帮我把", "帮我看", "帮我看看", "请帮我", "请帮我把", "请问", "我说的是", "我说", "我想", "那个", "就是",
 }
 
-CJK_OR_LATIN_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff]")
+# A single kana is a common ASR misreading of noise, so kana needs two in a row.
+CJK_OR_LATIN_RE = re.compile(r"[A-Za-z0-9\u4e00-\u9fff\uac00-\ud7a3]|[\u3041-\u30ff]{2}")
 
 # 按住说话（PTT）最大音频缓冲上限：24 kHz * 2 字节 * 120 秒
 MAX_PTT_AUDIO_BYTES = 24000 * 2 * 120

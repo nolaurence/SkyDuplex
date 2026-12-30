@@ -14,6 +14,7 @@ import {
 } from "antd";
 import {
   DeleteOutlined,
+  ExportOutlined,
   PlusOutlined,
   ReloadOutlined,
   SafetyCertificateOutlined,
@@ -22,6 +23,7 @@ import {
 import type {
   DiagnosticsBusSnapshot,
   DiagnosticsMetricsSnapshot,
+  DiagnosticsRunEntry,
   ToolBridgeSnapshot,
 } from "../../shared/protocol";
 import type { SidecarClient } from "../sidecar/client";
@@ -37,6 +39,9 @@ export function DiagnosticsPanel({ client }: DiagnosticsPanelProps) {
   const [bus, setBus] = useState<DiagnosticsBusSnapshot | null>(null);
   const [bridge, setBridge] = useState<ToolBridgeSnapshot | null>(null);
   const [grants, setGrants] = useState<string[]>([]);
+  const [runs, setRuns] = useState<DiagnosticsRunEntry[]>([]);
+  const [replayBusyId, setReplayBusyId] = useState<string | null>(null);
+  const [replayNotice, setReplayNotice] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -59,16 +64,18 @@ export function DiagnosticsPanel({ client }: DiagnosticsPanelProps) {
     setLoading(true);
     setError(null);
     try {
-      const [m, b, t, g] = await Promise.all([
+      const [m, b, t, g, r] = await Promise.all([
         client.getDiagnosticsMetrics(20),
         client.getDiagnosticsBus(25),
         client.getToolBridgeStatus(),
         client.getSafetyGrants(),
+        client.getDiagnosticsRuns(8).catch(() => ({ runsRoot: "", runs: [] })),
       ]);
       setMetrics(m);
       setBus(b);
       setBridge(t);
       setGrants(g.grants || []);
+      setRuns(r.runs || []);
     } catch (err) {
       setError(`诊断数据拉取失败：${err instanceof Error ? err.message : String(err)}`);
     } finally {
@@ -125,6 +132,30 @@ export function DiagnosticsPanel({ client }: DiagnosticsPanelProps) {
   const handleResetGrants = async () => {
     const res = await client.resetSafetyGrants();
     setGrants(res.grants || []);
+  };
+
+  const handleOpenReplay = async (runId?: string) => {
+    const key = runId || "__latest__";
+    setReplayBusyId(key);
+    setReplayNotice(null);
+    setError(null);
+    try {
+      const res = await client.generateDiagnosticsReplay(runId);
+      if (res.ok && res.reportUrl) {
+        const fullUrl = client.resolveSidecarHttpUrl(res.reportUrl);
+        setReplayNotice(`已生成回放报告：${res.runId}（${res.reportPath || fullUrl}）`);
+        if (window.skydiveBridge?.openExternalUrl) {
+          await window.skydiveBridge.openExternalUrl(fullUrl);
+        }
+        await refreshAll();
+      } else {
+        setError(res.error || "生成离线回放报告失败");
+      }
+    } catch (err) {
+      setError(`生成离线回放报告失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setReplayBusyId(null);
+    }
   };
 
   const fg = metrics?.foreground;
@@ -330,6 +361,62 @@ export function DiagnosticsPanel({ client }: DiagnosticsPanelProps) {
       </Card>
 
       {/* 5. 会话级安全审批授权 */}
+      <Card
+        size="small"
+        title="离线可视化回放报告（runs/）"
+        extra={
+          <Button
+            size="small"
+            type="primary"
+            icon={<ExportOutlined />}
+            loading={replayBusyId === "__latest__"}
+            disabled={runs.length === 0}
+            onClick={() => void handleOpenReplay()}
+          >
+            生成并打开最新回放
+          </Button>
+        }
+      >
+        {replayNotice && (
+          <Alert type="success" showIcon message={replayNotice} style={{ marginBottom: 10 }} />
+        )}
+        {runs.length > 0 ? (
+          <Space direction="vertical" size={6} style={{ width: "100%" }}>
+            {runs.slice(0, 6).map((item) => (
+              <Flex
+                key={item.runId}
+                justify="space-between"
+                align="center"
+                style={{ fontSize: 12, padding: "6px 8px", borderRadius: 6, background: "rgba(127,127,127,0.06)" }}
+              >
+                <Space size={6} wrap>
+                  <Text strong className="ms-mono">{item.runId}</Text>
+                  <Tag>{item.steps} 步 / {item.actions} 动作</Tag>
+                  {item.opsGroupCount > 0 && <Tag color="blue">ops_group {item.opsGroupCount}</Tag>}
+                  {item.screenshotOmittedSteps > 0 && (
+                    <Tag color="cyan">省截屏 {item.screenshotOmittedSteps}</Tag>
+                  )}
+                  {item.failures > 0 && <Tag color="red">失败 {item.failures}</Tag>}
+                </Space>
+                <Button
+                  size="small"
+                  icon={<ExportOutlined />}
+                  loading={replayBusyId === item.runId}
+                  onClick={() => void handleOpenReplay(item.runId)}
+                >
+                  打开报告
+                </Button>
+              </Flex>
+            ))}
+          </Space>
+        ) : (
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            暂无 runs/ 历史会话目录，执行任意桌面任务后即可一键生成交互式 HTML 回放报告。
+          </Text>
+        )}
+      </Card>
+
+      {/* 6. 会话级安全审批授权 */}
       <Card
         size="small"
         title={

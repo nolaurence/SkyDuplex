@@ -1,6 +1,17 @@
 """SkyDuplex `runs/` 会话离线可视化诊断与评测回放工具包。"""
 from __future__ import annotations
 
+from .benchmark import (
+    BenchmarkComparisonReport,
+    BenchmarkPreset,
+    BenchmarkScenario,
+    PresetBenchmarkSummary,
+    ScenarioOutcome,
+    compare_run_dirs,
+    format_benchmark_report_text,
+    run_cua_benchmark,
+    write_benchmark_html,
+)
 from .cli import format_batch_summary_text, format_run_summary_text, main
 from .html_report import (
     render_batch_index_html,
@@ -51,6 +62,11 @@ __all__ = [
     "ActionItem",
     "ActionOverlay",
     "BatchDiagnosticsSummary",
+    "BenchmarkComparisonReport",
+    "BenchmarkPreset",
+    "BenchmarkScenario",
+    "PresetBenchmarkSummary",
+    "ScenarioOutcome",
     "FAILURE_BASH_ERROR",
     "FAILURE_CATEGORY_ORDER",
     "FAILURE_EXECUTOR_ERROR",
@@ -78,18 +94,22 @@ __all__ = [
     "build_action_overlay",
     "build_reflection_buckets",
     "classify_action_error",
+    "compare_run_dirs",
     "compute_batch_summary",
     "compute_latency_stats",
     "compute_percentile",
     "compute_run_summary",
     "discover_run_dirs",
     "format_batch_summary_text",
+    "format_benchmark_report_text",
     "format_run_summary_text",
     "is_run_dir",
     "load_run",
     "main",
     "render_batch_index_html",
     "render_run_report_html",
+    "run_cua_benchmark",
     "write_batch_reports",
+    "write_benchmark_html",
     "write_run_report",
 ]

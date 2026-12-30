@@ -130,6 +130,7 @@ async def stream_and_execute_fast_step(
     early_partial: bool,
     ephemeral_probe: bool,
     commit_ephemeral_user: Callable[[], None],
+    screenshot_omitted: bool = False,
 ) -> FastStepOutcome:
     """流式读取快模型输出并逐行并发分派执行，支持软暂停、ref 校验与无损中断落盘。"""
     parser = LineActionParser()
@@ -331,7 +332,13 @@ async def stream_and_execute_fast_step(
     ttft_ms = 0.0 if instant_clear and step == 1 else rt.llm.last_ttft_ms
     rt.memory.record_usage(fast_usage)
     raw_action_text = "".join(raw_chunks).strip() or "noop"
-    rt.history.log_actions(step, raw_action_text, step_results, ttft_ms=ttft_ms)
+    rt.history.log_actions(
+        step,
+        raw_action_text,
+        step_results,
+        ttft_ms=ttft_ms,
+        screenshot_omitted=screenshot_omitted,
+    )
 
     has_real_action = any(r.command.verb != "noop" for r in step_results)
     had_gui_action = any(

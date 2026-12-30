@@ -1198,6 +1198,19 @@ def load_run(
             title, subtitle = _summarize_fast_action_title(action_items, raw_text, interrupted)
             total_exec_ms = round(sum(a.elapsed_ms for a in action_items), 2)
 
+            is_ops_group = bool(
+                raw_text.lstrip().lower().startswith("ops_group")
+                or ev.get("ops_group")
+                or any(a.verb == "ops_group" for a in action_items)
+            )
+            screenshot_omitted = bool(ev.get("screenshot_omitted"))
+            step_meta: dict[str, Any] = {}
+            if is_ops_group:
+                step_meta["ops_group"] = True
+                step_meta["ops_group_substeps"] = len(action_items)
+            if screenshot_omitted:
+                step_meta["screenshot_omitted"] = True
+
             step_obj = TimelineStep(
                 index=len(steps) + 1,
                 event_idx=ev_idx,
@@ -1220,6 +1233,7 @@ def load_run(
                 raw_text=raw_text,
                 actions=action_items,
                 interrupted=interrupted,
+                metadata=step_meta,
             )
             pending_think_frames.clear()
             steps.append(step_obj)

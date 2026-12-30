@@ -5,6 +5,13 @@
 ## [Unreleased]
 
 ### 新增 (Added)
+- **P0/P1/P2 全栈架构闭环与工程能力升级**：
+  - **GitHub Actions Electron CI**：在 `.github/workflows/ci.yml` 新增 `electron-app` 工作流，自动校验 `tsc --noEmit`、`vitest run` 与主/渲染进程生产构建。
+  - **持久化 MCP 连接池与双端自动调用**：升级 `tool_bridge.py` 支持常驻 stdio 会话池（自动复用子进程与断线重连）与 Streamable HTTP/SSE MCP 传输；将 `mcp_list` / `mcp_call` 接入 System 2 慢反思工具循环（`reflect_runner.py`），并将 `kind="mcp"` 接入语音前台 `delegate_task` 与 `SidecarEngine`。
+  - **实时诊断面板 ↔ `runs/` 离线可视化回放联动**：`skydive_agent.diagnostics` 新增 `ops_group` 批处理与 `screenshot=auto/off` 省截屏统计；后端新增 `/v1/diagnostics/runs`、`/v1/diagnostics/replay` 与 `/v1/diagnostics/report/{run_id}`，Electron「诊断与扩展」面板支持一键生成并打开最新 HTML 回放报告。
+  - **SQLite 记忆与 System 2 双向打通**：`sqlite_memory.py` 新增规则式用户画像自动抽取（常用浏览器/编辑器/工作目录/回复偏好）与 `build_planner_memory_context`，并联动注入 System 2 启动摘要与 `recall_history` 记忆检索。
+  - **CUA A/B 回归基准引擎**：新增 `skydive_agent.diagnostics.benchmark` 与 `python -m skydive_agent.diagnostics benchmark` CLI（支持 `baseline` vs `optimized` 矩阵对比、自包含 HTML 报告与真实 `runs/` 目录 `--compare` 差异分析）。
+  - **移植上游 `MiG-NJU/MiniSkydive` 高价值修复**：反思救援请求保持 user/assistant 交替、官方 DeepSeek thinking 开关与 Kimi 固定 temperature 兼容、7×24 归档截屏上限裁剪（`FrameRetentionPolicy`）、跨午夜纯时钟 `recall_history` 窗口解析、Win32 1970 时间戳保护、麦克风队列 `QueueFull` 防护、WebSocket ASR 空终句撤回及韩文/假名短语过滤修复。
 - **`runs/` 离线可视化诊断与评测回放工具（`skydive_agent.diagnostics`）**：
   - 新增 `src/skydive_agent/diagnostics/` 完整诊断引擎与 CLI（支持 `python -m skydive_agent.diagnostics`、`skydive-diag` 与 `skydive-agent diag`），自动容错解析 `events.jsonl` 并支持 `history.txt` 回退与 `low_think_summary` 回补。
   - 生成**零外部依赖的自包含中文 HTML 诊断报告**，支持暗色/亮色主题、交互式时间轴回放（播放/倍速/快捷键/筛选）、每步操作前后截图对比、SVG 点击落点准星与拖拽箭头标注、UIA `@eN` 命中率与 `STALE_REF` 统计、反思耗时分布直方图与缓存命中率、8 类失败归因一键定位，以及全目录 `--all` 批量对比 `index.html`。

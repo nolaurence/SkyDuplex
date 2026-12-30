@@ -64,6 +64,7 @@ class PreparedFastTurn:
     had_live_motion: bool
     pin_turn: bool
     ephemeral_probe: bool
+    screenshot_omitted: bool = False
 
 
 def is_public_wan_without_dedup(llm: Any) -> bool:
@@ -74,14 +75,31 @@ def is_public_wan_without_dedup(llm: Any) -> bool:
     return not getattr(llm, "_dedup_enabled", False)
 
 
-def restore_startup_memory_digest(history: Any, memory: Any, *, enabled: bool) -> bool:
-    """在启动阶段将历史持久化桌面记忆摘要注入共享上下文，返回是否实际恢复了内容。"""
-    if not enabled or not hasattr(history, "build_startup_digest"):
+def restore_startup_memory_digest(
+    history: Any,
+    memory: Any,
+    *,
+    enabled: bool,
+    memory_store: Any | None = None,
+) -> bool:
+    """在启动阶段将历史持久化桌面记忆摘要（含 SQLite 用户画像与近期收据）注入共享上下文。"""
+    if not enabled:
         return False
-    digest = history.build_startup_digest()
-    if not digest:
+    parts: list[str] = []
+    if hasattr(history, "build_startup_digest"):
+        digest = history.build_startup_digest()
+        if digest:
+            parts.append(digest)
+    if memory_store is not None and hasattr(memory_store, "build_planner_memory_context"):
+        try:
+            sq = memory_store.build_planner_memory_context("", limit=4, max_chars=800)
+            if sq:
+                parts.append(f"[PERSISTENT SQLITE USER MEMORY]\n{sq}")
+        except Exception:
+            pass
+    if not parts:
         return False
-    memory.append_user(digest, frame=None, tag="prior_memory_digest")
+    memory.append_user("\n\n".join(parts), frame=None, tag="prior_memory_digest")
     memory.append_assistant(
         "Understood — prior persistent computer memory loaded.",
         tag="prior_memory_ack",
@@ -265,12 +283,15 @@ async def prepare_fast_turn(rt: Any, state: GoalLoopState) -> PreparedFastTurn:
     state.prefetched_ui_snap = None
     rt._active_ui_refs = ui_refs
 
+    screenshot_omitted = False
     if screenshot_mode == "off":
+        screenshot_omitted = attach_frame is not None or bool(attach_extra_frames)
         attach_frame = None
         attach_extra_frames = []
         latest_attached = None
     elif screenshot_mode == "auto" and ui_dense and not had_live_motion and step > 1:
         # Skip redundant screenshot upload when dense AX/UIA elements are available on follow-up steps
+        screenshot_omitted = attach_frame is not None or bool(attach_extra_frames)
         attach_frame = None
         attach_extra_frames = []
         latest_attached = None
@@ -312,6 +333,7 @@ async def prepare_fast_turn(rt: Any, state: GoalLoopState) -> PreparedFastTurn:
         had_live_motion=had_live_motion,
         pin_turn=pin_turn,
         ephemeral_probe=ephemeral_probe,
+        screenshot_omitted=screenshot_omitted,
     )
 
 
