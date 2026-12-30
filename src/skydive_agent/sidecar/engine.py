@@ -53,6 +53,7 @@ from ..context.sqlite_memory import ForegroundMemoryStore
 from ..types import ActionCommand, ActionResult, EngineEvent, ScreenFrame
 from .bus import AgentBus, TaskLedger
 from .fast_path import is_follow_up_input_intent, match_direct_type_commands, match_fast_path_commands
+from .frame_streamer import run_sidecar_frame_stream_loop
 from .safety import (
     ApprovalGate,
     SpeechPreferenceState,
@@ -60,6 +61,7 @@ from .safety import (
     assess_intent_risk,
     parse_speech_preference,
 )
+from .session_config import apply_sidecar_session_config
 from .telemetry import LatencyTracker
 from .tool_bridge import ExternalToolBridge
 
@@ -522,6 +524,18 @@ class SidecarSession:
             asyncio.create_task(self._execute_coding_task(task_id, trace_id, agent_id, text, workspace, use_wt))
             return
 
+        if kind == "mcp":
+            srv_name = str(msg.get("server") or "").strip()
+            tool_name = str(msg.get("tool") or "").strip()
+            raw_agent = str(msg.get("agent") or "").strip()
+            if (not srv_name or not tool_name) and ("." in raw_agent or "/" in raw_agent):
+                sep = "." if "." in raw_agent else "/"
+                srv_name, tool_name = [p.strip() for p in raw_agent.split(sep, 1)]
+            raw_args = msg.get("arguments")
+            tool_args = dict(raw_args) if isinstance(raw_args, dict) else {}
+            asyncio.create_task(self._execute_mcp_task(task_id, trace_id, srv_name, tool_name, tool_args, text))
+            return
+
         # Full-duplex sequential chaining: if the user says "点输入框" and immediately follows up with
         # "输入 xxx" / "回车" while the click task is still finishing, queue the follow-up instead of
         # aborting the in-flight click (which would otherwise lose the click target & input focus).
@@ -572,6 +586,41 @@ class SidecarSession:
             err = f"Coding Agent 执行异常：{exc}"
             self.task_ledger.update(task_id, status="failed", summary=err)
             self.telemetry.finish_trace(trace_id, status="failed", route="coding")
+            await self.push_task_event(task_id, "failed", err)
+
+    async def _execute_mcp_task(
+        self,
+        task_id: str,
+        trace_id: str,
+        server_name: str,
+        tool_name: str,
+        arguments: dict[str, Any],
+        description: str,
+    ) -> None:
+        target_label = f"{server_name}.{tool_name}" if server_name and tool_name else (description or "mcp")
+        self.task_ledger.update(task_id, status="running", summary=f"正在调用 MCP 工具 ({target_label})...")
+        await self.push_task_event(task_id, "started", f"正在调用 MCP 工具 {target_label}...")
+        try:
+            if not server_name or not tool_name:
+                raise ValueError("MCP delegation requires server and tool (e.g. server.tool)")
+            res = await self.tool_bridge.call_mcp_tool(server_name, tool_name, arguments)
+            reply_text = json.dumps(res, ensure_ascii=False)[:400]
+            self.task_ledger.update(task_id, status="completed", summary=reply_text, reply=reply_text)
+            self.telemetry.finish_trace(trace_id, status="completed", route="mcp")
+            if self.memory_store is not None:
+                self.memory_store.record_receipt(self.session_id, task_id, description or target_label, "completed", reply_text)
+            await self.bus.publish(
+                "task.finished",
+                {"taskId": task_id, "outcome": "completed", "summary": reply_text, "server": server_name, "tool": tool_name},
+                source="mcp_bridge",
+                trace_id=trace_id,
+                task_id=task_id,
+            )
+            await self.push_task_event(task_id, "completed", reply_text, reply=reply_text)
+        except Exception as exc:
+            err = f"MCP 工具调用失败：{exc}"
+            self.task_ledger.update(task_id, status="failed", summary=err)
+            self.telemetry.finish_trace(trace_id, status="failed", route="mcp")
             await self.push_task_event(task_id, "failed", err)
 
     def _start_intent_task(self, task_id: str, text: str, mode: str, *, trace_id: str | None = None) -> None:
@@ -787,77 +836,7 @@ class SidecarSession:
             )
 
     async def handle_session_config(self, msg: dict[str, Any]) -> None:
-        cfg_llm = self.runtime.cfg.llm
-        cfg_agent = self.runtime.cfg.agent
-        if isinstance(msg.get("provider"), str) and msg["provider"].strip():
-            cfg_llm.provider = msg["provider"].strip().lower()
-            self.base_runtime.cfg.llm.provider = cfg_llm.provider
-        if isinstance(msg.get("vlmEndpoint"), str) and sanitize_ascii_field(msg["vlmEndpoint"]):
-            new_base = sanitize_ascii_field(msg["vlmEndpoint"]).rstrip("/")
-            endpoint_changed = new_base != cfg_llm.base_url
-            cfg_llm.base_url = new_base
-            self.base_runtime.cfg.llm.base_url = cfg_llm.base_url
-            if endpoint_changed:
-                self.runtime._server_len_checked = False
-                self._schedule_llm_warmup()
-        if isinstance(msg.get("model"), str) and sanitize_ascii_field(msg["model"]):
-            cfg_llm.model = sanitize_ascii_field(msg["model"])
-            self.base_runtime.cfg.llm.model = cfg_llm.model
-        if isinstance(msg.get("antigravityModel"), str) and msg["antigravityModel"].strip():
-            cfg_llm.antigravity_model = msg["antigravityModel"].strip()
-            self.base_runtime.cfg.llm.antigravity_model = cfg_llm.antigravity_model
-        if isinstance(msg.get("apiKey"), str):
-            key = sanitize_ascii_field(msg["apiKey"])
-            cfg_llm.api_key_value = key
-            cfg_llm.api_key_cleared = key == ""
-            self.base_runtime.cfg.llm.api_key_value = key
-            self.base_runtime.cfg.llm.api_key_cleared = key == ""
-        if isinstance(msg.get("dpiMode"), str) and msg["dpiMode"].strip():
-            cfg_agent.dpi_mode = set_windows_dpi_mode(msg["dpiMode"].strip())
-            self.base_runtime.cfg.agent.dpi_mode = cfg_agent.dpi_mode
-        if isinstance(msg.get("safetyConfirmEnabled"), bool):
-            cfg_agent.safety_confirm_enabled = msg["safetyConfirmEnabled"]
-        if isinstance(msg.get("safetyConfirmTimeoutS"), (int, float)):
-            cfg_agent.safety_confirm_timeout_s = max(1.0, float(msg["safetyConfirmTimeoutS"]))
-            self.approval_gate.default_timeout_s = cfg_agent.safety_confirm_timeout_s
-        if isinstance(msg.get("dryRun"), bool):
-            cfg_agent.dry_run = msg["dryRun"]
-            if not self.base_runtime._custom_executor:
-                self._guarded_executor.inner = (
-                    DryRunExecutor()
-                    if cfg_agent.dry_run
-                    else make_platform_executor(
-                        target=normalize_device_target(cfg_agent.device_target),
-                        dry_run=False,
-                        coord_space=cfg_agent.coord_space,
-                        adb_serial=cfg_agent.adb_serial,
-                        adb_path=cfg_agent.adb_path,
-                    )
-                )
-        if isinstance(msg.get("coordSpace"), str) and msg["coordSpace"].strip():
-            cs = msg["coordSpace"].strip().lower()
-            if cs in ("pixel", "1000", "normalized"):
-                cfg_agent.coord_space = cs
-                self.base_runtime.cfg.agent.coord_space = cs
-                if hasattr(self._guarded_executor.inner, "coord_space"):
-                    self._guarded_executor.inner.coord_space = cs  # type: ignore[attr-defined]
-                self.runtime.sync_target_prompt()
-        if isinstance(msg.get("frameFps"), (int, float)):
-            self._frame_fps = max(0.2, min(4.0, float(msg["frameFps"])))
-        if isinstance(msg.get("frameStreamEnabled"), bool):
-            self._set_frame_stream(msg["frameStreamEnabled"])
-        if isinstance(msg.get("screenshotMode"), str):
-            sm = msg["screenshotMode"].strip().lower()
-            if sm in ("always", "auto", "off"):
-                cfg_agent.screenshot_mode = sm
-                self.base_runtime.cfg.agent.screenshot_mode = sm
-        if isinstance(msg.get("opsGroupEnabled"), bool):
-            cfg_agent.ops_group_enabled = msg["opsGroupEnabled"]
-            self.base_runtime.cfg.agent.ops_group_enabled = msg["opsGroupEnabled"]
-        if isinstance(msg.get("plannerPrewarmEnabled"), bool):
-            cfg_agent.planner_prewarm_enabled = msg["plannerPrewarmEnabled"]
-            self.base_runtime.cfg.agent.planner_prewarm_enabled = msg["plannerPrewarmEnabled"]
-
+        apply_sidecar_session_config(self, msg)
         await self.push_status(self.state, "配置已热更新", task_id=self.current_task_id)
 
     def _set_frame_stream(self, enabled: bool) -> None:
@@ -869,57 +848,7 @@ class SidecarSession:
             self._frame_stream_task = None
 
     async def _frame_stream_loop(self) -> None:
-        """Forward low-FPS (~1 FPS or change-triggered) JPEG frames directly at 640px for Omni."""
-        try:
-            while not self._closed and self._frame_stream_enabled:
-                interval = 1.0 / max(0.2, self._frame_fps)
-                try:
-                    self._stream_seq += 1
-                    frame = await asyncio.to_thread(
-                        self._provide_frame, self._stream_seq, max_edge=640, jpeg_quality=55
-                    )
-                    if (
-                        not self._blank_frame_warned
-                        and not callable(self._frame_capturer)
-                        and await asyncio.to_thread(is_likely_blank_screen_frame, frame.jpeg_bytes)
-                    ):
-                        self._blank_frame_warned = True
-                        print(
-                            "[SCREEN] 检测到纯色空白截屏（大概率缺少屏幕录制权限），请检查系统隐私设置并重启终端。",
-                            flush=True,
-                        )
-                    ratio = await asyncio.to_thread(
-                        SkyDiveRuntime._visual_diff_ratio,
-                        self._last_pushed_frame_bytes,
-                        frame.jpeg_bytes,
-                    )
-                    if self._last_pushed_frame_bytes is None or ratio >= 0.035:
-                        self._last_pushed_frame_bytes = frame.jpeg_bytes
-                        compact = (
-                            frame
-                            if max(frame.width, frame.height) <= 640
-                            else await asyncio.to_thread(
-                                SkyDiveRuntime._downscale_frame, frame, 640, jpeg_quality=55
-                            )
-                        )
-                        await self.send_json(
-                            {
-                                "type": "screen_frame",
-                                "seq": frame.seq,
-                                "width": compact.width,
-                                "height": compact.height,
-                                "mimeType": compact.mime_type,
-                                "data": base64.b64encode(compact.jpeg_bytes).decode("ascii"),
-                                "changeRatio": round(ratio, 4),
-                                "activeApp": self._refresh_active_app() or None,
-                                "timestamp": _now_ms(),
-                            }
-                        )
-                except Exception:
-                    pass
-                await asyncio.sleep(interval)
-        except asyncio.CancelledError:
-            raise
+        await run_sidecar_frame_stream_loop(self)
 
     async def run(self) -> None:
         await self.ws.accept()

@@ -1,15 +1,11 @@
 /**
- * 可插拔全双工实时语音前台引擎（基于统一 `WireCodec` 层）
+ * 可插拔全双工实时语音前台引擎（基于统一 `WireCodec` 层与高内聚控制器）
  *
- * 核心能力：
- * 1. 协议与业务彻底解耦：各厂商帧编解码下沉至 `codecs/*`，本管理器只处理统一语义事件；
- *    严格分离 `taskId` 与瞬时模型 `callId`。
- * 2. 语音预连接（Preconnect）：待命时可提前握手建连（不开麦克风，保留 60s），唤醒时零延迟复用。
- * 3. 推测性提前委派（Speculative Early Delegation）：说话 1.8s 短停顿或 3.0s 连续发言时，
- *    发送轻量预热提醒并预热后台 Planner，压低首动作延迟。
- * 4. 无感会话轮转（Session Handoff）：上下文占用逼近阈值时，拉取 Sidecar SQLite 记忆包
- *    预热新连接，待自然停顿无缝切换（保留进行中 `taskId`）。
- * 5. 语音静默偏好与分段延迟埋点：`uplinkRms`、`outboxMs`、`firstToolCallMs`、`ttfaMs`。
+ * 模块分工：
+ * - `codecs/*`：厂商 WebSocket 帧编解码（MiniCPM-o 5.5 / OpenAI / Qwen / GLM / Gemini / Local Omni）
+ * - `sessionHandoff.ts`：Preconnect 暖连接（60s 保活）与两阶段无感会话轮转（Session Handoff）
+ * - `speculativeDelegation.ts`：推测性提前委派状态机与分段延迟埋点
+ * - `speechPreference.ts`：语音静默/完成播报偏好解析与门控
  */
 
 import type {
@@ -34,22 +30,29 @@ import {
   type WireCodec,
   type WireInboundEvent,
 } from "./codecs";
+import { PreconnectManager, SessionHandoffController } from "./sessionHandoff";
+import { SpeculativeDelegationTracker } from "./speculativeDelegation";
+import {
+  parseLocalSpeechPreference,
+  SpeechPreferenceController,
+  type SpeechPreferenceMode,
+} from "./speechPreference";
 
-export { buildMiniCpmO55WsUrl, REALTIME_PRESETS, type RealtimePreset };
-
-export type SpeechPreferenceMode = "default" | "announce_on_finish" | "quiet";
-
-const PRECONNECT_IDLE_TTL_MS = 60_000;
-const SPECULATIVE_PAUSE_MIN_MS = 1800;
-const SPECULATIVE_CONTINUOUS_MS = 3000;
-const SPECULATIVE_RETRY_COOLDOWN_MS = 3500;
-const SPECULATIVE_MAX_REMINDERS = 2;
+export { buildMiniCpmO55WsUrl, REALTIME_PRESETS, type RealtimePreset, type SpeechPreferenceMode };
 
 export interface RealtimeBridgeActions {
   onDispatchIntent: (
     intent: string,
     mode: "fast" | "auto",
-    extra?: { kind?: "cua" | "coding"; agent?: string; callId?: string; traceId?: string }
+    extra?: {
+      kind?: "cua" | "coding" | "mcp";
+      agent?: string;
+      server?: string;
+      tool?: string;
+      arguments?: Record<string, unknown>;
+      callId?: string;
+      traceId?: string;
+    }
   ) => string;
   onSteerTask: (taskId: string, feedback: string) => void;
   onAbortTask: (reason: string) => void;
@@ -60,24 +63,6 @@ export interface RealtimeBridgeActions {
   onTelemetry?: (report: TelemetryReportMessage) => void;
   onSpeechPreferenceChange?: (mode: SpeechPreferenceMode) => void;
   onPrewarmPlanner?: () => void;
-}
-
-function parseLocalSpeechPreference(text: string): { mode: SpeechPreferenceMode; ttlMs: number | null } | null {
-  const s = (text || "").trim();
-  if (!s || s.length > 48) return null;
-  if (/(?:恢复默认|恢复语音|恢复播报|可以说话了|restore\s+defaults)/i.test(s)) {
-    return { mode: "default", ttlMs: null };
-  }
-  if (/(?:先别说话|暂时别说话|先安静一下|暂时静音|先不要播报|stay\s+quiet\s+for\s+now)/i.test(s)) {
-    return { mode: "quiet", ttlMs: 300_000 };
-  }
-  if (/(?:保持安静|全程静音|不要语音播报|关掉播报|不要出声|stay\s+silent)/i.test(s)) {
-    return { mode: "quiet", ttlMs: null };
-  }
-  if (/(?:完成时告诉我|做完告诉我|每个任务完成告诉我|汇报结果|tell\s+me\s+when\s+you\s+finish)/i.test(s)) {
-    return { mode: "announce_on_finish", ttlMs: null };
-  }
-  return null;
 }
 
 export class RealtimeVoiceManager {
@@ -94,44 +79,17 @@ export class RealtimeVoiceManager {
   private lastErrorMsg: string | null = null;
   private active = false;
 
-  // Preconnect warm standby socket (no mic opened)
-  private preconnectWs: WebSocket | null = null;
-  private preconnectCodec: WireCodec | null = null;
-  private preconnectKey = "";
-  private preconnectReady = false;
-  private preconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private preconnectCtrl = new PreconnectManager();
+  private handoffCtrl = new SessionHandoffController();
+  private speculative = new SpeculativeDelegationTracker();
+  private speechPref = new SpeechPreferenceController();
 
-  // Seamless session rotation (two-stage handoff)
-  private rotating = false;
-  private standbyWs: WebSocket | null = null;
-  private standbyCodec: WireCodec | null = null;
-  private standbyReady = false;
-  private rotationCount = 0;
   private contextUsageRatio = 0;
   private sessionStartedAt = 0;
-
-  // Speculative early delegation state
-  private speechStartedAt = 0;
-  private lastSpeechActiveAt = 0;
-  private lastReminderAt = 0;
-  private remindersInUtterance = 0;
-  private delegatedInUtterance = false;
-  private assistantSpokeInUtterance = false;
-  private lastAudioOutAt = 0;
-  private currentTurnTraceId: string | null = null;
-  private firstAudioRecorded = false;
-
-  // Speech reply preference
-  private speechPrefMode: SpeechPreferenceMode = "default";
-  private speechPrefExpiresAt: number | null = null;
-
-  // Telemetry counters
   private quietSkippedTotal = 0;
-  private lastTelemetryPushAt = 0;
   private latestRms = 0;
-  private lastOutboxMs: number | undefined;
-  private lastTtfaMs: number | undefined;
-  private lastFirstToolCallMs: number | undefined;
+  private lastOutboxMs: number | undefined = undefined;
+  private lastTelemetryPushAt = 0;
 
   constructor(settings: AppSettings, actions: RealtimeBridgeActions) {
     this.settings = settings;
@@ -143,17 +101,15 @@ export class RealtimeVoiceManager {
   }
 
   get speechPreference(): SpeechPreferenceMode {
-    if (this.speechPrefExpiresAt !== null && Date.now() >= this.speechPrefExpiresAt) {
-      this.speechPrefMode = "default";
-      this.speechPrefExpiresAt = null;
-      this.actions.onSpeechPreferenceChange?.("default");
-    }
-    return this.speechPrefMode;
+    return this.speechPref.currentMode;
   }
 
   setSpeechPreference(mode: SpeechPreferenceMode, ttlMs: number | null = null): void {
-    this.speechPrefMode = mode;
-    this.speechPrefExpiresAt = ttlMs ? Date.now() + ttlMs : null;
+    this.speechPref.setMode(mode, ttlMs);
+    if (mode === "quiet") {
+      this.player.flush();
+      this.cancelLocalTts();
+    }
     this.actions.onSpeechPreferenceChange?.(mode);
   }
 
@@ -167,138 +123,23 @@ export class RealtimeVoiceManager {
       settings.realtimeEndpoint !== this.settings.realtimeEndpoint ||
       settings.realtimeModel !== this.settings.realtimeModel ||
       settings.realtimeApiKey !== this.settings.realtimeApiKey ||
+      settings.localOmniEndpoint !== this.settings.localOmniEndpoint ||
       (settings.realtimeProvider === "minicpm_o_5_5" &&
         settings.sendScreenFramesToRealtime !== this.settings.sendScreenFramesToRealtime);
     this.settings = settings;
     if (providerChanged) {
-      this.disposePreconnect();
+      this.preconnectCtrl.dispose();
     }
     if (this.active && providerChanged) {
       void this.restart();
     }
   }
 
-  private settingsFingerprint(): string {
-    return [
-      this.settings.realtimeProvider,
-      this.settings.realtimeEndpoint,
-      this.settings.realtimeModel,
-      this.settings.realtimeApiKey,
-      String(this.settings.sendScreenFramesToRealtime),
-      this.settings.localOmniEndpoint,
-    ].join("|");
-  }
-
-  /**
-   * 语音预连接（不打开麦克风与屏幕流，最长保活 60 秒），用户点击唤醒时直接毫秒级复用。
-   */
+  /** 语音预连接（不打开麦克风与屏幕流，最长保活 60 秒），用户点击唤醒时直接毫秒级复用。 */
   preconnect(): void {
-    if (this.active || !this.settings.voicePreconnectEnabled) return;
-    if (this.settings.realtimeProvider === "local_asr_fallback") return;
-
-    const fp = this.settingsFingerprint();
-    if (this.preconnectWs && this.preconnectKey === fp && this.preconnectWs.readyState <= WebSocket.OPEN) {
-      return;
-    }
-    this.disposePreconnect();
-
-    const preset = REALTIME_PRESETS[this.settings.realtimeProvider] || REALTIME_PRESETS.minicpm_o_5_5;
-    const codec = createWireCodec(this.settings.realtimeProvider);
-    if (codec.validateSettings?.(this.settings)) {
-      return;
-    }
-
-    let spec: { url: string; protocols: string[] };
-    try {
-      spec = codec.buildConnectionSpec(this.settings, preset);
-    } catch {
-      return;
-    }
-
-    try {
-      const ws = spec.protocols.length > 0 ? new WebSocket(spec.url, spec.protocols) : new WebSocket(spec.url);
-      this.preconnectWs = ws;
-      this.preconnectCodec = codec;
-      this.preconnectKey = fp;
-      this.preconnectReady = false;
-
-      ws.onopen = () => {
-        for (const frame of codec.encodeHandshake(this.settings, preset)) {
-          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(frame));
-        }
-        if (this.settings.realtimeProvider !== "minicpm_o_5_5" && this.settings.realtimeProvider !== "local_omni") {
-          this.preconnectReady = true;
-          this.pushTelemetry(true);
-        }
-      };
-      ws.onmessage = (ev) => {
-        try {
-          const parsed = JSON.parse(String(ev.data)) as Record<string, unknown>;
-          for (const item of codec.decodeFrame(parsed)) {
-            if (item.kind === "lifecycle" && item.event.type === "session.created") {
-              this.preconnectReady = true;
-              this.pushTelemetry(true);
-            }
-          }
-        } catch {
-          // ignore
-        }
-      };
-      ws.onclose = () => {
-        if (this.preconnectWs === ws) {
-          this.disposePreconnect();
-        }
-      };
-      ws.onerror = () => {
-        if (this.preconnectWs === ws) {
-          this.disposePreconnect();
-        }
-      };
-
-      this.preconnectTimer = globalThis.setTimeout(() => {
-        this.disposePreconnect();
-      }, PRECONNECT_IDLE_TTL_MS);
-    } catch {
-      this.disposePreconnect();
-    }
-  }
-
-  private disposePreconnect(): void {
-    if (this.preconnectTimer !== null) {
-      globalThis.clearTimeout(this.preconnectTimer);
-      this.preconnectTimer = null;
-    }
-    if (this.preconnectWs) {
-      const ws = this.preconnectWs;
-      this.preconnectWs = null;
-      try {
-        const closeFrame = this.preconnectCodec?.encodeClose?.();
-        if (closeFrame && ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify(closeFrame));
-        }
-        ws.close(1000, "preconnect_idle_release");
-      } catch {
-        // ignore
-      }
-    }
-    this.preconnectCodec = null;
-    this.preconnectReady = false;
-    this.preconnectKey = "";
-  }
-
-  private disposeStandby(): void {
-    this.rotating = false;
-    this.standbyReady = false;
-    if (this.standbyWs) {
-      const ws = this.standbyWs;
-      this.standbyWs = null;
-      try {
-        ws.close(1000, "standby_cancel");
-      } catch {
-        // ignore
-      }
-    }
-    this.standbyCodec = null;
+    this.preconnectCtrl.preconnect(this.settings, this.active, () => {
+      this.pushTelemetry(true);
+    });
   }
 
   async start(): Promise<void> {
@@ -310,36 +151,19 @@ export class RealtimeVoiceManager {
     const preset = REALTIME_PRESETS[this.settings.realtimeProvider] || REALTIME_PRESETS.minicpm_o_5_5;
 
     if (this.settings.realtimeProvider === "local_asr_fallback") {
-      this.disposePreconnect();
+      this.preconnectCtrl.dispose();
       this.actions.onConnectionState("connecting", `正在连接 ${preset.label}...`);
       await this.startLocalAsrFallback();
       return;
     }
 
-    // Reuse warm preconnected socket if config matches & socket is open
-    const fp = this.settingsFingerprint();
-    if (
-      this.preconnectWs &&
-      this.preconnectCodec &&
-      this.preconnectKey === fp &&
-      this.preconnectWs.readyState === WebSocket.OPEN
-    ) {
-      const warmWs = this.preconnectWs;
-      const warmCodec = this.preconnectCodec;
-      const alreadyReady = this.preconnectReady;
-      if (this.preconnectTimer !== null) {
-        globalThis.clearTimeout(this.preconnectTimer);
-        this.preconnectTimer = null;
-      }
-      this.preconnectWs = null;
-      this.preconnectCodec = null;
-      this.preconnectReady = false;
-      this.preconnectKey = "";
-      this.attachActiveSocket(warmWs, warmCodec, preset, true, alreadyReady);
+    const adopted = this.preconnectCtrl.adoptIfMatching(this.settings);
+    if (adopted) {
+      this.attachActiveSocket(adopted.ws, adopted.codec, preset, true, adopted.alreadySessionCreated);
       return;
     }
 
-    this.disposePreconnect();
+    this.preconnectCtrl.dispose();
     this.actions.onConnectionState("connecting", `正在连接 ${preset.label}...`);
     await this.startRealtimeSocket(preset);
   }
@@ -349,7 +173,7 @@ export class RealtimeVoiceManager {
     this.mic.stop();
     this.player.flush();
     this.cancelLocalTts();
-    this.disposeStandby();
+    this.handoffCtrl.dispose();
     this.codec?.reset();
     if (this.ws) {
       const ws = this.ws;
@@ -386,21 +210,12 @@ export class RealtimeVoiceManager {
     }
     this.lastReportMs = now;
     const contextText = `[后台桌面状态] state=${msg.state} app=${msg.activeApp || "unknown"} summary=${msg.summary}`;
-    const speakNow = msg.state === "waiting_confirm" && this.shouldSpeakFor("confirm");
+    const speakNow = msg.state === "waiting_confirm" && this.speechPref.shouldSpeakFor("confirm");
     this.injectContextNote(contextText, speakNow);
   }
 
-  private shouldSpeakFor(eventKind: "step" | "completed" | "failed" | "confirm"): boolean {
-    const mode = this.speechPreference;
-    if (mode === "quiet") return false;
-    if (mode === "announce_on_finish") {
-      return eventKind === "completed" || eventKind === "failed" || eventKind === "confirm";
-    }
-    return true;
-  }
-
   private speakLocalTts(text: string): void {
-    if (!this.shouldSpeakFor("completed")) return;
+    if (!this.speechPref.shouldSpeakFor("completed")) return;
     const clean = (text || "").trim();
     if (!clean || typeof window === "undefined" || !("speechSynthesis" in window)) return;
     try {
@@ -433,7 +248,7 @@ export class RealtimeVoiceManager {
       if (this.activeTaskId === ev.taskId) this.activeTaskId = null;
       const replyText = (ev.reply || "").trim();
       const p = this.settings.realtimeProvider;
-      const allowSpeak = this.shouldSpeakFor(kind === "failed" ? "failed" : "completed");
+      const allowSpeak = this.speechPref.shouldSpeakFor(kind === "failed" ? "failed" : "completed");
       if (replyText && (p === "local_omni" || p === "local_asr_fallback")) {
         this.actions.onTranscript("assistant", replyText);
         if (this.active && allowSpeak) {
@@ -456,14 +271,10 @@ export class RealtimeVoiceManager {
   forwardScreenFrame(frame: ScreenFrameMessage): void {
     if (!this.active || !this.settings.sendScreenFramesToRealtime) return;
     if (!this.ws || this.ws.readyState !== WebSocket.OPEN || !this.codec) return;
-    const outbound = this.codec.encodeScreenFrame(frame);
-    for (const f of outbound) {
+    for (const f of this.codec.encodeScreenFrame(frame)) {
       this.sendJson(f);
     }
-    // Also mirror latest screen frame to standby codec during handoff warm-up
-    if (this.standbyCodec) {
-      this.standbyCodec.encodeScreenFrame(frame);
-    }
+    this.handoffCtrl.mirrorScreenFrame(frame);
   }
 
   private sendJson(obj: Record<string, unknown>, targetWs?: WebSocket | null): void {
@@ -477,8 +288,7 @@ export class RealtimeVoiceManager {
 
   private injectContextNote(text: string, speakNow: boolean): void {
     if (!this.codec || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
-    const frames = this.codec.encodeContextNote(text, speakNow);
-    for (const f of frames) {
+    for (const f of this.codec.encodeContextNote(text, speakNow)) {
       this.sendJson(f);
     }
   }
@@ -490,185 +300,74 @@ export class RealtimeVoiceManager {
     this.lastTelemetryPushAt = now;
     this.actions.onTelemetry({
       type: "telemetry_report",
-      traceId: this.currentTurnTraceId || undefined,
+      traceId: this.speculative.currentTurnTraceId || undefined,
       provider: this.settings.realtimeProvider,
       uplinkRms: Number(this.latestRms.toFixed(4)),
       outboxMs: this.lastOutboxMs !== undefined ? Number(this.lastOutboxMs.toFixed(1)) : undefined,
-      ttfaMs: this.lastTtfaMs !== undefined ? Number(this.lastTtfaMs.toFixed(1)) : undefined,
+      ttfaMs: this.speculative.lastTtfaMs !== undefined ? Number(this.speculative.lastTtfaMs.toFixed(1)) : undefined,
       firstToolCallMs:
-        this.lastFirstToolCallMs !== undefined ? Number(this.lastFirstToolCallMs.toFixed(1)) : undefined,
+        this.speculative.lastFirstToolCallMs !== undefined
+          ? Number(this.speculative.lastFirstToolCallMs.toFixed(1))
+          : undefined,
       contextUsageRatio: Number(this.contextUsageRatio.toFixed(4)),
       quietSkipped: this.quietSkippedTotal,
-      rotations: this.rotationCount,
-      preconnectReady: this.preconnectReady,
+      rotations: this.handoffCtrl.rotationCount,
+      preconnectReady: this.preconnectCtrl.isReady,
     });
   }
 
-  /**
-   * 推测性提前委派检测（参考 LivePilot）：
-   * 说话持续 >= 3.0s 或说话 >= 1.8s 后出现短停顿且尚未委派/回复时，
-   * 发送轻量预提醒并通知后台预热 Planner（不抢占已入队任务，最多 2 次，间隔 >= 3.5s）。
-   */
   private evaluateSpeculativeDelegation(micLevel: number): void {
-    if (!this.settings.speculativeDelegationEnabled || !this.active || !this.codec?.supportsStandaloneEvents) {
-      return;
+    const tick = this.speculative.onMicLevel(micLevel, {
+      enabled: this.settings.speculativeDelegationEnabled,
+      active: this.active,
+      supportsStandaloneEvents: Boolean(this.codec?.supportsStandaloneEvents),
+      hasPendingConfirm: Boolean(this.pendingConfirmId),
+    });
+    if (tick.startedSpeech) {
+      this.actions.onPrewarmPlanner?.();
     }
-    const now = Date.now();
-    const isTalking = micLevel > 0.08;
-    if (isTalking) {
-      if (this.speechStartedAt === 0) {
-        this.speechStartedAt = now;
-        this.remindersInUtterance = 0;
-        this.delegatedInUtterance = false;
-        this.assistantSpokeInUtterance = false;
-        this.firstAudioRecorded = false;
-        this.currentTurnTraceId = `tr_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-        this.actions.onPrewarmPlanner?.();
-      }
-      this.lastSpeechActiveAt = now;
-    }
-    if (this.speechStartedAt === 0 || this.pendingConfirmId) return;
-
-    const spokenMs = now - this.speechStartedAt;
-    const silenceMs = now - this.lastSpeechActiveAt;
-    const sinceReminder = now - this.lastReminderAt;
-
-    if (
-      !this.delegatedInUtterance &&
-      !this.assistantSpokeInUtterance &&
-      this.remindersInUtterance < SPECULATIVE_MAX_REMINDERS &&
-      sinceReminder >= SPECULATIVE_RETRY_COOLDOWN_MS &&
-      ((spokenMs >= SPECULATIVE_PAUSE_MIN_MS && silenceMs >= 320 && silenceMs <= 1200) ||
-        (isTalking && spokenMs >= SPECULATIVE_CONTINUOUS_MS))
-    ) {
-      this.remindersInUtterance += 1;
-      this.lastReminderAt = now;
+    if (tick.shouldRemind) {
       this.injectContextNote(
         "[早期意图预判提示] 若已听清明确的第一步安全桌面意图，可立即异步调用 run_cua，否则继续倾听不要打断用户。",
         false
       );
     }
-
-    if (!isTalking && silenceMs > 1800) {
-      this.speechStartedAt = 0;
+    if (tick.endedSpeech) {
       this.maybePromoteStandbyRotation();
     }
   }
 
-  /**
-   * 检查上下文用量是否达到轮转阈值；达到时后台拉取 SQLite handoff 上下文并预热新连接。
-   */
   private maybeStartSessionRotation(): void {
-    if (
-      !this.settings.sessionRotationEnabled ||
-      !this.active ||
-      this.rotating ||
-      this.settings.realtimeProvider === "local_asr_fallback" ||
-      this.settings.realtimeProvider === "local_omni"
-    ) {
-      return;
-    }
-    const threshold = Math.max(0.45, Math.min(0.95, this.settings.sessionRotationThreshold || 0.8));
-    const elapsedRatio = Math.min(1, (Date.now() - this.sessionStartedAt) / (8 * 60_000));
-    const effectiveRatio = Math.max(this.contextUsageRatio, elapsedRatio);
-    this.contextUsageRatio = effectiveRatio;
-    if (effectiveRatio < threshold) return;
-
-    void this.prepareStandbyRotation();
-  }
-
-  private async prepareStandbyRotation(): Promise<void> {
-    if (this.rotating || !this.active) return;
-    this.rotating = true;
-    const preset = REALTIME_PRESETS[this.settings.realtimeProvider] || REALTIME_PRESETS.minicpm_o_5_5;
-
-    let handoffPrompt = "";
-    try {
-      const resp = await fetch(`${this.settings.sidecarUrl.replace(/\/+$/, "")}/v1/memory/handoff`);
-      if (resp.ok) {
-        const data = (await resp.json()) as { handoffPrompt?: string };
-        handoffPrompt = String(data.handoffPrompt || "");
-      }
-    } catch {
-      // continue with empty handoff context
-    }
-    if (!this.active) {
-      this.rotating = false;
-      return;
-    }
-
-    const nextCodec = createWireCodec(this.settings.realtimeProvider);
-    let spec: { url: string; protocols: string[] };
-    try {
-      spec = nextCodec.buildConnectionSpec(this.settings, preset);
-    } catch {
-      this.rotating = false;
-      return;
-    }
-
-    try {
-      const ws = spec.protocols.length > 0 ? new WebSocket(spec.url, spec.protocols) : new WebSocket(spec.url);
-      this.standbyWs = ws;
-      this.standbyCodec = nextCodec;
-      this.standbyReady = false;
-
-      ws.onopen = () => {
-        for (const frame of nextCodec.encodeHandshake(this.settings, preset, handoffPrompt)) {
-          if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(frame));
-        }
-        if (this.settings.realtimeProvider !== "minicpm_o_5_5") {
-          this.standbyReady = true;
-          this.maybePromoteStandbyRotation();
-        }
-      };
-      ws.onmessage = (ev) => {
-        try {
-          const parsed = JSON.parse(String(ev.data)) as Record<string, unknown>;
-          for (const item of nextCodec.decodeFrame(parsed)) {
-            if (item.kind === "lifecycle" && item.event.type === "session.created") {
-              this.standbyReady = true;
-              this.maybePromoteStandbyRotation();
-            }
-          }
-        } catch {
-          // ignore
-        }
-      };
-      ws.onerror = () => {
-        if (this.standbyWs === ws) this.disposeStandby();
-      };
-      ws.onclose = () => {
-        if (this.standbyWs === ws) this.disposeStandby();
-      };
-    } catch {
-      this.disposeStandby();
-    }
+    const check = this.handoffCtrl.shouldTriggerRotation(this.settings, {
+      active: this.active,
+      contextUsageRatio: this.contextUsageRatio,
+      sessionStartedAt: this.sessionStartedAt,
+    });
+    this.contextUsageRatio = check.effectiveRatio;
+    if (!check.trigger) return;
+    void this.handoffCtrl.prepareStandby(
+      this.settings,
+      () => this.active,
+      () => this.maybePromoteStandbyRotation()
+    );
   }
 
   private maybePromoteStandbyRotation(): void {
-    if (!this.standbyReady || !this.standbyWs || !this.standbyCodec || !this.active) return;
-    // Wait for a natural pause (neither user speaking nor assistant audio playing right now)
-    const now = Date.now();
-    if (this.speechStartedAt > 0 || now - this.lastAudioOutAt < 1000) return;
+    if (!this.active || !this.handoffCtrl.isStandbyReady) return;
+    if (!this.speculative.isQuietForCutover()) return;
+    const taken = this.handoffCtrl.takeReadyStandby();
+    if (!taken) return;
 
     const oldWs = this.ws;
     const oldCodec = this.codec;
-    const nextWs = this.standbyWs;
-    const nextCodec = this.standbyCodec;
-
-    this.standbyWs = null;
-    this.standbyCodec = null;
-    this.standbyReady = false;
-    this.rotating = false;
-
     const preset = REALTIME_PRESETS[this.settings.realtimeProvider] || REALTIME_PRESETS.minicpm_o_5_5;
-    this.ws = nextWs;
-    this.codec = nextCodec;
-    this.contextUsageRatio = 0;
-    this.sessionStartedAt = now;
-    this.rotationCount += 1;
 
-    this.bindSocketHandlers(nextWs, nextCodec, preset, true);
+    this.ws = taken.ws;
+    this.codec = taken.codec;
+    this.contextUsageRatio = 0;
+    this.sessionStartedAt = Date.now();
+    this.bindSocketHandlers(taken.ws, taken.codec, preset, true);
+
     if (oldWs) {
       try {
         const closeFrame = oldCodec?.encodeClose?.();
@@ -851,8 +550,7 @@ export class RealtimeVoiceManager {
       if (this.ws !== ws) return;
       try {
         const parsed = JSON.parse(String(ev.data)) as Record<string, unknown>;
-        const events = codec.decodeFrame(parsed);
-        for (const item of events) {
+        for (const item of codec.decodeFrame(parsed)) {
           this.dispatchInboundEvent(item, codec, preset);
         }
       } catch {
@@ -900,7 +598,6 @@ export class RealtimeVoiceManager {
       this.setSpeechPreference(pref.mode, pref.ttlMs);
     }
     this.actions.onTranscript("user", clean);
-    // Persist user transcript to SQLite foreground memory asynchronously
     void fetch(`${this.settings.sidecarUrl.replace(/\/+$/, "")}/v1/memory/turn`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -915,16 +612,10 @@ export class RealtimeVoiceManager {
     }
 
     if (item.kind === "audio") {
-      this.lastAudioOutAt = Date.now();
-      this.assistantSpokeInUtterance = true;
-      if (!this.firstAudioRecorded && this.speechStartedAt > 0) {
-        this.firstAudioRecorded = true;
-        this.lastTtfaMs = Math.max(1, Date.now() - this.speechStartedAt);
+      if (this.speculative.recordAssistantAudio()) {
         this.pushTelemetry(true);
       }
-      if (this.speechPreference === "quiet") {
-        return;
-      }
+      if (this.speechPreference === "quiet") return;
       try {
         if (item.format === "float32") {
           this.player.enqueueFloat32(decodeFloat32Base64(item.base64), item.sampleRate);
@@ -941,7 +632,7 @@ export class RealtimeVoiceManager {
       if (item.role === "user") {
         this.handleUserTranscript(item.text);
       } else {
-        this.assistantSpokeInUtterance = true;
+        this.speculative.assistantSpokeInUtterance = true;
         this.actions.onTranscript("assistant", item.text);
         if (item.isFinal) {
           void fetch(`${this.settings.sidecarUrl.replace(/\/+$/, "")}/v1/memory/turn`, {
@@ -956,16 +647,10 @@ export class RealtimeVoiceManager {
     }
 
     if (item.kind === "tool_call") {
-      this.delegatedInUtterance = true;
-      if (this.speechStartedAt > 0) {
-        this.lastFirstToolCallMs = Math.max(1, Date.now() - this.speechStartedAt);
-      }
-      let result: Record<string, unknown>;
-      if (item.parseError) {
-        result = { accepted: false, error: item.parseError };
-      } else {
-        result = this.executeNonBlockingTool(item.name, item.args, item.callId);
-      }
+      this.speculative.recordToolCall();
+      const result = item.parseError
+        ? { accepted: false, error: item.parseError }
+        : this.executeNonBlockingTool(item.name, item.args, item.callId);
       for (const frame of codec.encodeToolResult(item.callId, item.name, result)) {
         this.sendJson(frame);
       }
@@ -984,9 +669,10 @@ export class RealtimeVoiceManager {
         return;
       }
       if (ev.type === "session.loading") {
-        const pct = ev.progress !== null && ev.progress !== undefined
-          ? Math.round(Math.max(0, Math.min(1, ev.progress)) * 100)
-          : null;
+        const pct =
+          ev.progress !== null && ev.progress !== undefined
+            ? Math.round(Math.max(0, Math.min(1, ev.progress)) * 100)
+            : null;
         this.actions.onConnectionState("connecting", pct !== null ? `${ev.stage} (${pct}%)` : ev.stage);
         return;
       }
@@ -1025,7 +711,7 @@ export class RealtimeVoiceManager {
     }
   }
 
-  /** 非阻塞执行前台模型发起的 CUA/Coding 工具调用，立即返回接受回执 */
+  /** 非阻塞执行前台模型发起的 CUA/Coding/MCP 工具调用，立即返回接受回执 */
   private executeNonBlockingTool(
     name: string,
     argsRaw: string | Record<string, unknown>,
@@ -1042,7 +728,7 @@ export class RealtimeVoiceManager {
       args = argsRaw;
     }
 
-    const traceId = this.currentTurnTraceId || `tr_${Date.now().toString(36)}`;
+    const traceId = this.speculative.currentTurnTraceId || `tr_${Date.now().toString(36)}`;
 
     if (name === "run_cua") {
       const intent = String(args.intent || "").trim();
@@ -1056,16 +742,36 @@ export class RealtimeVoiceManager {
     if (name === "delegate_task") {
       const message = String(args.message || args.intent || "").trim();
       if (!message) return { accepted: false, error: "empty_message" };
-      const kind = args.kind === "coding" ? "coding" : "cua";
+      const kind: "cua" | "coding" | "mcp" =
+        args.kind === "coding" ? "coding" : args.kind === "mcp" ? "mcp" : "cua";
       const agent = typeof args.agent === "string" ? args.agent : undefined;
-      const taskId = this.actions.onDispatchIntent(message, "auto", { kind, agent, callId, traceId });
+      const server = typeof args.server === "string" ? args.server : undefined;
+      const tool = typeof args.tool === "string" ? args.tool : undefined;
+      const toolArgs =
+        args.arguments && typeof args.arguments === "object" && !Array.isArray(args.arguments)
+          ? (args.arguments as Record<string, unknown>)
+          : undefined;
+      const taskId = this.actions.onDispatchIntent(message, "auto", {
+        kind,
+        agent,
+        server,
+        tool,
+        arguments: toolArgs,
+        callId,
+        traceId,
+      });
       this.activeTaskId = taskId;
       return {
         accepted: true,
         async: true,
         taskId,
         kind,
-        message: kind === "coding" ? "已异步委派给本地编程智能体" : "任务已异步提交给后台执行引擎",
+        message:
+          kind === "coding"
+            ? "已异步委派给本地编程智能体"
+            : kind === "mcp"
+              ? "已异步调用外部 MCP 工具"
+              : "任务已异步提交给后台执行引擎",
       };
     }
 
