@@ -38,11 +38,16 @@ from ..audio.windows_aec import (
 )
 from ..config import AppConfig, sanitize_ascii_field
 from ..context.history_store import HistoryStore
+from ..context.sqlite_memory import ForegroundMemoryStore
 from ..llm.antigravity_provider import AntigravityAuthManager
 from ..llm.realtime_bridge import resolve_realtime_provider
 from ..models.local_models import LocalModelManager
 from ..models.omni_bridge import LocalOmniDuplexBridge
+from ..sidecar.bus import AgentBus
 from ..sidecar.engine import SidecarSession
+from ..sidecar.safety import ApprovalGate
+from ..sidecar.telemetry import LatencyTracker
+from ..sidecar.tool_bridge import ExternalToolBridge, McpServerConfig
 from .console_ui import CONSOLE_HTML
 from .security import LocalOriginGuard
 from .skydive_session import SkydiveAppSession
@@ -177,6 +182,12 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
     sessions = SessionManager(rt)
     auth_manager = getattr(rt.llm, "auth", None) or AntigravityAuthManager()
     model_manager = LocalModelManager()
+    agent_bus = AgentBus()
+    memory_store = ForegroundMemoryStore(os.path.join(rt.cfg.context.runs_dir, "foreground_memory.sqlite3"))
+    latency_tracker = LatencyTracker()
+    tool_bridge = ExternalToolBridge()
+    shared_approval_gate = ApprovalGate(default_timeout_s=rt.cfg.agent.safety_confirm_timeout_s)
+    active_sidecars: set[SidecarSession] = set()
 
     @asynccontextmanager
     async def lifespan(_app: Starlette):
@@ -185,6 +196,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
         try:
             yield
         finally:
+            memory_store.close()
             await auth_manager.aclose()
             await model_manager.aclose()
             await sessions.aclose_all()
@@ -520,8 +532,162 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             sessions.unregister_app_session(session.session_id)
 
     async def sidecar_ws(ws: WebSocket) -> None:
-        session = SidecarSession(ws, rt, model_manager=model_manager)
-        await session.run()
+        session = SidecarSession(
+            ws,
+            rt,
+            model_manager=model_manager,
+            bus=agent_bus,
+            memory_store=memory_store,
+            telemetry=latency_tracker,
+            tool_bridge=tool_bridge,
+            approval_gate=shared_approval_gate,
+        )
+        active_sidecars.add(session)
+        try:
+            await session.run()
+        finally:
+            active_sidecars.discard(session)
+
+    async def diagnostics_metrics_get(req: Request) -> JSONResponse:
+        limit = int(req.query_params.get("limit", "30") or 30)
+        return JSONResponse(latency_tracker.snapshot(limit=limit))
+
+    async def diagnostics_metrics_post(req: Request) -> JSONResponse:
+        body = await req.json()
+        if isinstance(body, dict):
+            latency_tracker.ingest_foreground_report(body)
+        return JSONResponse({"ok": True})
+
+    async def diagnostics_bus_get(req: Request) -> JSONResponse:
+        limit = int(req.query_params.get("limit", "40") or 40)
+        topic = req.query_params.get("topic") or None
+        active_tasks: list[dict[str, Any]] = []
+        recent_tasks: list[dict[str, Any]] = []
+        for sc in list(active_sidecars):
+            active_tasks.extend(sc.task_ledger.active_tasks())
+            recent_tasks.extend(sc.task_ledger.recent_tasks(limit=15))
+        return JSONResponse(
+            {
+                "topology": agent_bus.topology_snapshot(),
+                "messages": agent_bus.recent_messages(topic=topic, limit=limit),
+                "activeTasks": active_tasks,
+                "recentTasks": recent_tasks[-20:],
+            }
+        )
+
+    async def memory_handoff_get(req: Request) -> JSONResponse:
+        sid = _extract_session_id(req)
+        active_tasks: list[dict[str, Any]] = []
+        for sc in list(active_sidecars):
+            active_tasks.extend(sc.task_ledger.active_tasks())
+        payload = memory_store.build_handoff_payload(session_id=sid, active_tasks=active_tasks)
+        payload["stats"] = memory_store.stats()
+        return JSONResponse(payload)
+
+    async def memory_search_get(req: Request) -> JSONResponse:
+        q = str(req.query_params.get("q") or "").strip()
+        limit = int(req.query_params.get("limit", "8") or 8)
+        return JSONResponse(
+            {
+                "query": q,
+                "results": memory_store.search(q, limit=limit),
+                "stats": memory_store.stats(),
+            }
+        )
+
+    async def memory_turn_post(req: Request) -> JSONResponse:
+        body = await req.json()
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "invalid body"}, status_code=400)
+        sid = str(body.get("sessionId") or _extract_session_id(req) or "default")
+        role = str(body.get("role") or "user")
+        text = str(body.get("text") or "").strip()
+        kind = str(body.get("kind") or "speech")
+        task_id = str(body.get("taskId") or "") or None
+        row_id = memory_store.record_turn(sid, role, text, kind=kind, task_id=task_id)
+        return JSONResponse({"ok": True, "id": row_id})
+
+    async def memory_profile_post(req: Request) -> JSONResponse:
+        body = await req.json()
+        if not isinstance(body, dict) or not isinstance(body.get("key"), str):
+            return JSONResponse({"ok": False, "error": "key required"}, status_code=400)
+        memory_store.set_profile(body["key"], str(body.get("value") or ""))
+        return JSONResponse({"ok": True, "profile": memory_store.get_profile()})
+
+    async def tools_bridge_status(_req: Request) -> JSONResponse:
+        return JSONResponse(tool_bridge.status_snapshot())
+
+    async def tools_mcp_upsert(req: Request) -> JSONResponse:
+        body = await req.json()
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "invalid body"}, status_code=400)
+        try:
+            saved = tool_bridge.upsert_mcp_server(
+                McpServerConfig(
+                    name=str(body.get("name") or ""),
+                    command=str(body.get("command") or ""),
+                    args=[str(a) for a in (body.get("args") or [])],
+                    env={str(k): str(v) for k, v in (body.get("env") or {}).items()},
+                    enabled=bool(body.get("enabled", True)),
+                    description=str(body.get("description") or ""),
+                )
+            )
+            return JSONResponse({"ok": True, "server": saved, **tool_bridge.status_snapshot()})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def tools_mcp_delete(req: Request) -> JSONResponse:
+        name = req.path_params.get("name", "")
+        removed = tool_bridge.delete_mcp_server(name)
+        return JSONResponse({"ok": removed, **tool_bridge.status_snapshot()})
+
+    async def tools_mcp_list_tools(req: Request) -> JSONResponse:
+        name = req.path_params.get("name", "")
+        try:
+            tools = await tool_bridge.list_mcp_tools(name)
+            return JSONResponse({"ok": True, "server": name, "tools": tools})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def tools_mcp_call(req: Request) -> JSONResponse:
+        name = req.path_params.get("name", "")
+        body = await req.json()
+        tool_name = str((body or {}).get("tool") or "").strip()
+        arguments = (body or {}).get("arguments") or {}
+        if not tool_name:
+            return JSONResponse({"ok": False, "error": "tool name required"}, status_code=400)
+        try:
+            res = await tool_bridge.call_mcp_tool(name, tool_name, arguments)
+            return JSONResponse({"ok": True, "result": res})
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def tools_coding_run(req: Request) -> JSONResponse:
+        body = await req.json()
+        if not isinstance(body, dict):
+            return JSONResponse({"ok": False, "error": "invalid body"}, status_code=400)
+        agent_id = str(body.get("agent") or "claude").strip().lower()
+        prompt = str(body.get("prompt") or "").strip()
+        if not prompt:
+            return JSONResponse({"ok": False, "error": "prompt required"}, status_code=400)
+        try:
+            res = await tool_bridge.run_coding_agent(
+                agent_id,
+                prompt,
+                workspace=str(body.get("workspace") or "").strip() or None,
+                use_worktree=bool(body.get("useWorktree", False)),
+                timeout_s=float(body.get("timeoutS", 180.0)),
+            )
+            return JSONResponse(res)
+        except Exception as exc:
+            return JSONResponse({"ok": False, "error": str(exc)}, status_code=400)
+
+    async def safety_grants_get(_req: Request) -> JSONResponse:
+        return JSONResponse({"grants": shared_approval_gate.list_session_grants()})
+
+    async def safety_grants_reset(_req: Request) -> JSONResponse:
+        shared_approval_gate.reset_session_grants()
+        return JSONResponse({"ok": True, "grants": []})
 
     async def local_omni_ws(ws: WebSocket) -> None:
         active = getattr(app.state, "omni_bridge_override", None) or model_manager.get_active_omni_server()
@@ -945,6 +1111,21 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             Route("/v1/models/local/{model_id}/serve", local_models_serve, methods=["POST"]),
             Route("/v1/models/local/{model_id}", local_models_delete, methods=["DELETE"]),
             Route("/v1/windows/context", windows_display_context, methods=["GET"]),
+            Route("/v1/diagnostics/metrics", diagnostics_metrics_get, methods=["GET"]),
+            Route("/v1/diagnostics/metrics", diagnostics_metrics_post, methods=["POST"]),
+            Route("/v1/diagnostics/bus", diagnostics_bus_get, methods=["GET"]),
+            Route("/v1/memory/handoff", memory_handoff_get, methods=["GET"]),
+            Route("/v1/memory/search", memory_search_get, methods=["GET"]),
+            Route("/v1/memory/turn", memory_turn_post, methods=["POST"]),
+            Route("/v1/memory/profile", memory_profile_post, methods=["POST"]),
+            Route("/v1/tools/bridge", tools_bridge_status, methods=["GET"]),
+            Route("/v1/tools/mcp", tools_mcp_upsert, methods=["POST"]),
+            Route("/v1/tools/mcp/{name}", tools_mcp_delete, methods=["DELETE"]),
+            Route("/v1/tools/mcp/{name}/tools", tools_mcp_list_tools, methods=["POST"]),
+            Route("/v1/tools/mcp/{name}/call", tools_mcp_call, methods=["POST"]),
+            Route("/v1/tools/coding/run", tools_coding_run, methods=["POST"]),
+            Route("/v1/safety/grants", safety_grants_get, methods=["GET"]),
+            Route("/v1/safety/grants/reset", safety_grants_reset, methods=["POST"]),
             WebSocketRoute("/v1/stream", stream_ws),
             WebSocketRoute("/v1/session", skydive_session_ws),
             WebSocketRoute("/v1/sidecar", sidecar_ws),
@@ -966,4 +1147,9 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
     app.state.sessions = sessions
     app.state.auth_manager = auth_manager
     app.state.model_manager = model_manager
+    app.state.agent_bus = agent_bus
+    app.state.memory_store = memory_store
+    app.state.latency_tracker = latency_tracker
+    app.state.tool_bridge = tool_bridge
+    app.state.approval_gate = shared_approval_gate
     return app

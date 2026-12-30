@@ -13,6 +13,7 @@ Cleanly manages two distinct prebuilt C++ runtimes with strict completion valida
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import os
 import shutil
@@ -461,7 +462,7 @@ def locate_gguf_artifacts(model_dir: Path) -> dict[str, Path | None]:
         main_candidates.append(p)
 
     main_model: Path | None = None
-    for pref in ("q4_k_m", "q5_k_m", "q6_k", "q8_0", "q4_0", "f16"):
+    for pref in ("q4_k_m", "q5_k_m", "q6_k", "q8_0", "q4_0", "f16", "model.gguf"):
         for cand in main_candidates:
             if pref in cand.name.lower():
                 main_model = cand
@@ -471,6 +472,9 @@ def locate_gguf_artifacts(model_dir: Path) -> dict[str, Path | None]:
     if main_model is None and main_candidates:
         main_model = max(main_candidates, key=lambda x: x.stat().st_size if x.exists() else 0)
 
+    token2wav_dir = model_dir / "token2wav-gguf"
+    token2wav_files = sorted(token2wav_dir.glob("*.gguf")) if token2wav_dir.is_dir() else []
+
     return {
         "main": main_model,
         "mmproj": mmproj or vision,
@@ -478,7 +482,50 @@ def locate_gguf_artifacts(model_dir: Path) -> dict[str, Path | None]:
         "audio": audio,
         "tts": tts,
         "projector": projector,
+        "token2wav_dir": token2wav_dir if token2wav_files else None,
     }
+
+
+def verify_gguf_header(path: Path) -> bool:
+    """Return True if `path` exists and starts with the 4-byte `GGUF` magic header."""
+    try:
+        with path.open("rb") as fh:
+            return fh.read(4) == b"GGUF"
+    except OSError:
+        return False
+
+
+def verify_file_sha256(path: Path, expected_sha256: str) -> bool:
+    """Stream-verify a file's SHA-256 digest without loading it into memory."""
+    expected = (expected_sha256 or "").strip().lower()
+    if not expected or not path.is_file():
+        return False
+    h = hashlib.sha256()
+    try:
+        with path.open("rb") as fh:
+            while chunk := fh.read(1024 * 1024):
+                h.update(chunk)
+        return h.hexdigest().lower() == expected
+    except OSError:
+        return False
+
+
+def discover_local_o55_dir() -> Path | None:
+    """Search standard local MiniCPM-o 5.5 GGUF directories (`CPM_O55_MODELS`, `~/o55-duplex/models`, Downloads)."""
+    candidates: list[Path] = []
+    if env_dir := os.environ.get("CPM_O55_MODELS"):
+        candidates.append(Path(env_dir).expanduser())
+    home = Path.home()
+    candidates.append(home / "o55-duplex" / "models")
+    candidates.append(home / "Downloads" / "MiniCPM-o-5.5-Q4_K_M")
+    candidates.append(home / "Library" / "Caches" / "cpm-harness" / "o55" / "weights")
+    for cand in candidates:
+        if not cand.is_dir():
+            continue
+        arts = locate_gguf_artifacts(cand)
+        if arts["main"] is not None and verify_gguf_header(arts["main"]) and arts["audio"] is not None:
+            return cand
+    return None
 
 
 def pick_best_cuda_gpu() -> tuple[int, float] | None:

@@ -220,6 +220,66 @@ def _parse_overlay(verb: str, body: str, line: str) -> ActionCommand | None:
     return ActionCommand(verb=verb, args=args, raw=line)
 
 
+def _parse_ops_group(body: str, line: str, *, max_steps: int = 16) -> ActionCommand | None:
+    """Parse `ops_group [...]` (JSON list of command strings/dicts) or `ops_group cmd1 ; cmd2 ; cmd3`."""
+    raw_body = (body or "").strip()
+    if not raw_body:
+        return None
+    raw_items: list[str | dict] = []
+    if raw_body.startswith("[") and raw_body.endswith("]"):
+        try:
+            loaded = json.loads(raw_body)
+            if isinstance(loaded, list):
+                raw_items = [x for x in loaded if isinstance(x, (str, dict))]
+        except json.JSONDecodeError:
+            return None
+    else:
+        # Split on `;` outside quotes
+        buf: list[str] = []
+        in_quote: str | None = None
+        for idx, ch in enumerate(raw_body):
+            if in_quote:
+                buf.append(ch)
+                if ch == in_quote and (idx == 0 or raw_body[idx - 1] != "\\"):
+                    in_quote = None
+                continue
+            if ch in ('"', "'"):
+                in_quote = ch
+                buf.append(ch)
+            elif ch == ";":
+                seg = "".join(buf).strip()
+                if seg:
+                    raw_items.append(seg)
+                buf = []
+            else:
+                buf.append(ch)
+        tail = "".join(buf).strip()
+        if tail:
+            raw_items.append(tail)
+
+    steps: list[dict] = []
+    for item in raw_items[: max(1, int(max_steps))]:
+        if isinstance(item, dict) and isinstance(item.get("verb"), str):
+            v = item["verb"].strip().lower()
+            if v == "ops_group":
+                continue
+            sub = ActionCommand(verb=v, args={k: val for k, val in item.items() if k != "verb"}, raw=json.dumps(item, ensure_ascii=False))
+        elif isinstance(item, str):
+            sub_s = item.strip()
+            if not sub_s or sub_s.lower().startswith("ops_group"):
+                continue
+            sub = parse_action_line(sub_s)
+            if sub is None or sub.verb == "ops_group":
+                continue
+        else:
+            continue
+        steps.append({"verb": sub.verb, "args": sub.args, "raw": sub.raw})
+
+    if not steps:
+        return None
+    return ActionCommand(verb="ops_group", args={"steps": steps}, raw=line)
+
+
 def parse_action_line(raw_line: str) -> ActionCommand | None:
     line = _clean_line(raw_line)
     if not line or line.startswith("#") or line.startswith("```"):
@@ -229,6 +289,8 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
             obj = json.loads(line)
             if isinstance(obj, dict) and isinstance(obj.get("verb"), str):
                 verb = obj["verb"].strip().lower()
+                if verb == "ops_group" and isinstance(obj.get("steps"), list):
+                    return _parse_ops_group(json.dumps(obj["steps"], ensure_ascii=False), line)
                 return ActionCommand(verb=verb, args={k: v for k, v in obj.items() if k != "verb"}, raw=line)
         except json.JSONDecodeError:
             pass
@@ -236,6 +298,8 @@ def parse_action_line(raw_line: str) -> ActionCommand | None:
     # Handle string-argument verbs BEFORE shlex.split so contractions (It's) or unclosed quotes never drop replies!
     parts = line.split(None, 1)
     first_verb = parts[0].lower()
+    if first_verb == "ops_group" and len(parts) == 2:
+        return _parse_ops_group(parts[1], line)
     overlay_verb = _OVERLAY_ALIASES.get(first_verb, first_verb)
     if overlay_verb in _OVERLAY_OPTIONS:
         try:

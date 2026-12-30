@@ -97,6 +97,39 @@ class UIElementNode:
     focused: bool = False
 
 
+_QUERY_TOKEN_RE = re.compile(r"[a-z0-9_]{2,}|[\u4e00-\u9fff]{2,}", re.IGNORECASE)
+_QUERY_STOPWORDS = frozenset({
+    "点击", "点一下", "打开", "输入", "帮我", "给我", "请把", "一下", "那个", "这个", "然后", "里面",
+    "click", "open", "type", "the", "and", "for", "with", "into", "from", "this", "that",
+})
+
+
+def _extract_query_keywords(query: str) -> list[str]:
+    if not query:
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    cleaned = query.lower()
+    for sw in _QUERY_STOPWORDS:
+        if any("\u4e00" <= ch <= "\u9fff" for ch in sw):
+            cleaned = cleaned.replace(sw, " ")
+    for raw in _QUERY_TOKEN_RE.findall(cleaned):
+        tok = raw.strip()
+        if len(tok) < 2 or tok in _QUERY_STOPWORDS:
+            continue
+        if tok not in seen:
+            seen.add(tok)
+            out.append(tok)
+        # Also emit CJK 2-grams for long continuous Chinese phrases so partial UI labels still match
+        if len(tok) > 2 and all("\u4e00" <= ch <= "\u9fff" for ch in tok):
+            for i in range(len(tok) - 1):
+                bg = tok[i : i + 2]
+                if bg not in _QUERY_STOPWORDS and bg not in seen:
+                    seen.add(bg)
+                    out.append(bg)
+    return out[:16]
+
+
 @dataclass
 class UIElementsSnapshot:
     elements: list[UIElementNode] = field(default_factory=list)
@@ -106,21 +139,61 @@ class UIElementsSnapshot:
     elapsed_ms: float = 0.0
     truncated: bool = False
 
+    def is_dense_enough(self, *, min_controls: int = 6) -> bool:
+        """Return True when AX/UIA controls are rich enough to guide actions without forcing a screenshot."""
+        if len(self.elements) < max(1, int(min_controls)):
+            return False
+        labeled = sum(1 for el in self.elements if (el.label or "").strip())
+        return labeled >= max(3, int(min_controls) // 2)
+
+    def has_focused_search_input(self) -> bool:
+        for el in self.elements:
+            if el.focused and el.role in ("textfield", "combobox"):
+                return True
+        return False
+
+    def rank_for_query(self, query: str = "") -> tuple[list[UIElementNode], int]:
+        """Boost controls matching task keywords (especially when a search box is focused).
+
+        Returns `(ranked_elements, search_hits)`.
+        """
+        keywords = _extract_query_keywords(query)
+        if not keywords or not self.elements:
+            return list(self.elements), 0
+        search_active = self.has_focused_search_input()
+        scored: list[tuple[int, int, UIElementNode]] = []
+        hits = 0
+        for idx, el in enumerate(self.elements):
+            lbl = (el.label or "").lower()
+            match_cnt = sum(1 for kw in keywords if kw in lbl)
+            if match_cnt > 0:
+                hits += 1
+            score = match_cnt * (20 if search_active else 10)
+            if el.focused:
+                score += 5
+            scored.append((score, -idx, el))
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [item[2] for item in scored], hits
+
     def format_summary(
         self,
         *,
         coord_space: str = "1000",
         frame: ScreenFrame | None = None,
         max_nodes: int = 80,
+        query: str = "",
     ) -> str:
+        ranked, hits = self.rank_for_query(query)
         return format_ui_elements_summary(
-            self.elements,
+            ranked,
             display_bounds=self.display_bounds,
             coord_space=coord_space,
             frame=frame,
             active_app=self.active_app,
             window_title=self.window_title,
             max_nodes=max_nodes,
+            query=query,
+            search_hits=hits,
         )
 
 
@@ -168,6 +241,8 @@ def format_ui_elements_summary(
     active_app: str = "",
     window_title: str = "",
     max_nodes: int = 80,
+    query: str = "",
+    search_hits: int = 0,
 ) -> str:
     """Format visible UI elements into a compact prompt block with coordinates in the active coord_space."""
     if not elements or max_nodes <= 0:
@@ -179,6 +254,7 @@ def format_ui_elements_summary(
         if cs == "pixel" and frame is not None and frame.width > 0 and frame.height > 0
         else ("pixel" if cs == "pixel" else "0..1000")
     )
+    keywords = _extract_query_keywords(query)
 
     lines: list[str] = []
     seen: set[tuple[str, str, int, int]] = set()
@@ -197,11 +273,16 @@ def format_ui_elements_summary(
         if dedup_key in seen:
             continue
         seen.add(dedup_key)
-        focus_tag = " [focused]" if node.focused else ""
+        tags: list[str] = []
+        if node.focused:
+            tags.append("[focused]")
+        if keywords and label and any(kw in label.lower() for kw in keywords):
+            tags.append("[match]")
+        tag_suffix = (" " + " ".join(tags)) if tags else ""
         if label:
-            lines.append(f'- {node.role} "{label}" @({px},{py}){focus_tag}')
+            lines.append(f'- {node.role} "{label}" @({px},{py}){tag_suffix}')
         else:
-            lines.append(f"- {node.role} @({px},{py}){focus_tag}")
+            lines.append(f"- {node.role} @({px},{py}){tag_suffix}")
 
     if not lines:
         return ""
@@ -213,6 +294,8 @@ def format_ui_elements_summary(
         meta_parts.append(f'win="{_clean_label(window_title, 40)}"')
     meta_parts.append(f"coords={coord_label}")
     meta_parts.append(f"count={len(lines)}")
+    if search_hits > 0:
+        meta_parts.append(f"matches={search_hits}")
     header = f"Active UI elements ({', '.join(meta_parts)}):"
     return header + "\n" + "\n".join(lines) + "\n"
 
@@ -540,9 +623,10 @@ def capture_active_ui_elements_text(
     timeout_ms: int = 150,
     coord_space: str = "1000",
     frame: ScreenFrame | None = None,
+    query: str = "",
 ) -> str:
     """Capture and format active UI elements into a compact prompt string (returns '' on fallback)."""
     snap = capture_active_ui_elements(target=target, max_nodes=max_nodes, timeout_ms=timeout_ms)
     if not snap.elements:
         return ""
-    return snap.format_summary(coord_space=coord_space, frame=frame, max_nodes=max_nodes)
+    return snap.format_summary(coord_space=coord_space, frame=frame, max_nodes=max_nodes, query=query)

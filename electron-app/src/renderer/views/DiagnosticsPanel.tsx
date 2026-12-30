@@ -1,0 +1,361 @@
+import React, { useEffect, useState } from "react";
+import {
+  Alert,
+  Button,
+  Card,
+  Col,
+  Divider,
+  Flex,
+  Input,
+  Row,
+  Space,
+  Tag,
+  Typography,
+} from "antd";
+import {
+  DeleteOutlined,
+  PlusOutlined,
+  ReloadOutlined,
+  SafetyCertificateOutlined,
+  SearchOutlined,
+} from "@ant-design/icons";
+import type {
+  DiagnosticsBusSnapshot,
+  DiagnosticsMetricsSnapshot,
+  ToolBridgeSnapshot,
+} from "../../shared/protocol";
+import type { SidecarClient } from "../sidecar/client";
+
+const { Text } = Typography;
+
+interface DiagnosticsPanelProps {
+  client: SidecarClient;
+}
+
+export function DiagnosticsPanel({ client }: DiagnosticsPanelProps) {
+  const [metrics, setMetrics] = useState<DiagnosticsMetricsSnapshot | null>(null);
+  const [bus, setBus] = useState<DiagnosticsBusSnapshot | null>(null);
+  const [bridge, setBridge] = useState<ToolBridgeSnapshot | null>(null);
+  const [grants, setGrants] = useState<string[]>([]);
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const [memQuery, setMemQuery] = useState("");
+  const [memResults, setMemResults] = useState<
+    Array<{ source: string; title: string; text: string; score: number }>
+  >([]);
+  const [memStats, setMemStats] = useState<{
+    turns: number;
+    summaries: number;
+    receipts: number;
+  } | null>(null);
+
+  const [mcpName, setMcpName] = useState("");
+  const [mcpCommand, setMcpCommand] = useState("");
+  const [mcpArgs, setMcpArgs] = useState("");
+  const [mcpSaving, setMcpSaving] = useState(false);
+
+  const refreshAll = async () => {
+    setLoading(true);
+    setError(null);
+    try {
+      const [m, b, t, g] = await Promise.all([
+        client.getDiagnosticsMetrics(20),
+        client.getDiagnosticsBus(25),
+        client.getToolBridgeStatus(),
+        client.getSafetyGrants(),
+      ]);
+      setMetrics(m);
+      setBus(b);
+      setBridge(t);
+      setGrants(g.grants || []);
+    } catch (err) {
+      setError(`诊断数据拉取失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void refreshAll();
+  }, []);
+
+  const handleSearchMemory = async () => {
+    try {
+      const res = await client.searchForegroundMemory(memQuery.trim(), 8);
+      setMemResults(res.results || []);
+      setMemStats(res.stats || null);
+    } catch (err) {
+      setError(`记忆检索失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+  };
+
+  const handleAddMcp = async () => {
+    if (!mcpName.trim() || !mcpCommand.trim()) return;
+    setMcpSaving(true);
+    try {
+      const parsedArgs = mcpArgs
+        .trim()
+        .split(/\s+/)
+        .filter(Boolean);
+      const res = await client.upsertMcpServer({
+        name: mcpName.trim(),
+        command: mcpCommand.trim(),
+        args: parsedArgs,
+        enabled: true,
+      });
+      if (res.ok) {
+        setMcpName("");
+        setMcpCommand("");
+        setMcpArgs("");
+        await refreshAll();
+      } else if (res.error) {
+        setError(res.error);
+      }
+    } finally {
+      setMcpSaving(false);
+    }
+  };
+
+  const handleDeleteMcp = async (name: string) => {
+    await client.deleteMcpServer(name);
+    await refreshAll();
+  };
+
+  const handleResetGrants = async () => {
+    const res = await client.resetSafetyGrants();
+    setGrants(res.grants || []);
+  };
+
+  const fg = metrics?.foreground;
+
+  return (
+    <Space direction="vertical" size={16} style={{ width: "100%" }}>
+      <Flex justify="space-between" align="center">
+        <Text type="secondary">
+          实时观测全双工语音与后台执行分段延迟、AgentBus 事件流、SQLite 记忆与 MCP / Coding Agent 扩展。
+        </Text>
+        <Button icon={<ReloadOutlined />} loading={loading} onClick={() => void refreshAll()}>
+          刷新诊断
+        </Button>
+      </Flex>
+
+      {error && <Alert type="warning" showIcon message={error} />}
+
+      {/* 1. 分段延迟遥测 */}
+      <Card size="small" title="全链路分段延迟与前台遥测">
+        <Row gutter={[12, 12]}>
+          <Col span={6}>
+            <Text type="secondary" style={{ fontSize: 12 }}>前台协议</Text>
+            <div style={{ fontWeight: 600 }}>{fg?.provider || "-"}</div>
+          </Col>
+          <Col span={6}>
+            <Text type="secondary" style={{ fontSize: 12 }}>上行 RMS / 静音略过</Text>
+            <div style={{ fontWeight: 600 }}>
+              {fg ? `${fg.uplinkRms.toFixed(3)} / ${fg.quietSkipped}` : "-"}
+            </div>
+          </Col>
+          <Col span={6}>
+            <Text type="secondary" style={{ fontSize: 12 }}>首音延迟 TTFA / 工具延迟</Text>
+            <div style={{ fontWeight: 600 }}>
+              {fg?.ttfaMs != null ? `${fg.ttfaMs} ms` : "-"} /{" "}
+              {fg?.firstToolCallMs != null ? `${fg.firstToolCallMs} ms` : "-"}
+            </div>
+          </Col>
+          <Col span={6}>
+            <Text type="secondary" style={{ fontSize: 12 }}>上下文占用 / 轮转次数</Text>
+            <div style={{ fontWeight: 600 }}>
+              {fg ? `${Math.round(fg.contextUsageRatio * 100)}% / ${fg.rotations} 次` : "-"}
+            </div>
+          </Col>
+        </Row>
+
+        {metrics && Object.keys(metrics.summary).length > 0 && (
+          <>
+            <Divider style={{ margin: "12px 0" }} />
+            <Flex wrap="wrap" gap={8}>
+              {Object.entries(metrics.summary).map(([stage, st]) => (
+                <Tag key={stage} color="blue">
+                  {stage}: p50={st.p50 ?? "-"}ms · p95={st.p95 ?? "-"}ms ({st.count})
+                </Tag>
+              ))}
+            </Flex>
+          </>
+        )}
+
+        {metrics && metrics.recentTraces.length > 0 && (
+          <>
+            <Divider style={{ margin: "12px 0" }} />
+            <Space direction="vertical" size={6} style={{ width: "100%" }}>
+              {metrics.recentTraces.slice(0, 6).map((tr) => (
+                <Flex key={tr.traceId} justify="space-between" align="center" style={{ fontSize: 12 }}>
+                  <Space size={6}>
+                    <Tag color={tr.status === "completed" ? "green" : tr.status === "failed" ? "red" : "processing"}>
+                      {tr.route}
+                    </Tag>
+                    <Text ellipsis style={{ maxWidth: 280 }}>{tr.intent || tr.traceId}</Text>
+                  </Space>
+                  <Text type="secondary">
+                    e2e={tr.metrics.e2e_ms ?? "-"}ms · act={tr.metrics.action_exec_ms ?? "-"}ms
+                  </Text>
+                </Flex>
+              ))}
+            </Space>
+          </>
+        )}
+      </Card>
+
+      {/* 2. AgentBus 消息总线与任务台账 */}
+      <Card size="small" title="AgentBus 异步总线与任务台账">
+        <Flex gap={8} wrap="wrap" style={{ marginBottom: 8 }}>
+          <Tag>活跃任务：{bus?.activeTasks.length ?? 0}</Tag>
+          <Tag>审计事件：{bus?.topology.auditSize ?? 0}</Tag>
+          <Tag color={(bus?.topology.droppedMaxHop ?? 0) > 0 ? "orange" : "default"}>
+            防回环丢弃：{bus?.topology.droppedMaxHop ?? 0}
+          </Tag>
+        </Flex>
+        {(bus?.topology.topics || []).length > 0 ? (
+          <Flex wrap="wrap" gap={6}>
+            {bus!.topology.topics.map((t) => (
+              <Tag key={t.topic} color="geekblue">
+                {t.topic} ({t.totalCount})
+              </Tag>
+            ))}
+          </Flex>
+        ) : (
+          <Text type="secondary" style={{ fontSize: 12 }}>暂无总线事件，下发任务后自动记录。</Text>
+        )}
+      </Card>
+
+      {/* 3. SQLite 前台记忆混合检索 */}
+      <Card size="small" title="SQLite 前台结构化记忆与轮转检索">
+        <Space.Compact style={{ width: "100%", marginBottom: 10 }}>
+          <Input
+            placeholder="输入关键词检索历史对话、L2 摘要与操作收据..."
+            value={memQuery}
+            onChange={(e) => setMemQuery(e.target.value)}
+            onPressEnter={() => void handleSearchMemory()}
+          />
+          <Button icon={<SearchOutlined />} type="primary" onClick={() => void handleSearchMemory()}>
+            检索
+          </Button>
+        </Space.Compact>
+        {memStats && (
+          <Flex gap={8} style={{ marginBottom: 8 }}>
+            <Tag>对话轮次：{memStats.turns}</Tag>
+            <Tag>L2 摘要：{memStats.summaries}</Tag>
+            <Tag>操作收据：{memStats.receipts}</Tag>
+          </Flex>
+        )}
+        {memResults.length > 0 && (
+          <Space direction="vertical" size={6} style={{ width: "100%" }}>
+            {memResults.map((item, idx) => (
+              <div key={idx} style={{ fontSize: 12, padding: "6px 8px", borderRadius: 6, background: "rgba(127,127,127,0.08)" }}>
+                <Tag>{item.source}</Tag>
+                <Text strong>{item.title}</Text>
+                <div style={{ marginTop: 2, opacity: 0.8 }}>{item.text.slice(0, 180)}</div>
+              </div>
+            ))}
+          </Space>
+        )}
+      </Card>
+
+      {/* 4. MCP Client 与本地 Coding Agent 桥接 */}
+      <Card size="small" title="MCP Client 与本地 Coding Agent（ACP/CLI）">
+        <Text strong style={{ fontSize: 12 }}>已检测到的本地编程智能体</Text>
+        <Flex wrap="wrap" gap={8} style={{ margin: "8px 0 12px 0" }}>
+          {(bridge?.codingAgents || []).map((ag) => (
+            <Tag key={ag.id} color={ag.installed ? "success" : "default"}>
+              {ag.name} ({ag.installed ? "已安装" : "未检测到"})
+            </Tag>
+          ))}
+        </Flex>
+
+        <Divider style={{ margin: "10px 0" }} />
+        <Text strong style={{ fontSize: 12 }}>stdio MCP Server 配置</Text>
+        <Space direction="vertical" size={8} style={{ width: "100%", marginTop: 8 }}>
+          {(bridge?.mcpServers || []).map((srv) => (
+            <Flex key={srv.name} justify="space-between" align="center">
+              <Space>
+                <Tag color={srv.commandFound ? "green" : "orange"}>{srv.name}</Tag>
+                <Text code>{`${srv.command} ${srv.args.join(" ")}`.trim()}</Text>
+              </Space>
+              <Button
+                size="small"
+                danger
+                icon={<DeleteOutlined />}
+                onClick={() => void handleDeleteMcp(srv.name)}
+              />
+            </Flex>
+          ))}
+          <Row gutter={8}>
+            <Col span={6}>
+              <Input
+                size="small"
+                placeholder="名称（如 fs）"
+                value={mcpName}
+                onChange={(e) => setMcpName(e.target.value)}
+              />
+            </Col>
+            <Col span={6}>
+              <Input
+                size="small"
+                placeholder="命令（如 npx）"
+                value={mcpCommand}
+                onChange={(e) => setMcpCommand(e.target.value)}
+              />
+            </Col>
+            <Col span={8}>
+              <Input
+                size="small"
+                placeholder="参数（空格分隔）"
+                value={mcpArgs}
+                onChange={(e) => setMcpArgs(e.target.value)}
+              />
+            </Col>
+            <Col span={4}>
+              <Button
+                size="small"
+                type="primary"
+                block
+                icon={<PlusOutlined />}
+                loading={mcpSaving}
+                onClick={() => void handleAddMcp()}
+              >
+                添加
+              </Button>
+            </Col>
+          </Row>
+        </Space>
+      </Card>
+
+      {/* 5. 会话级安全审批授权 */}
+      <Card
+        size="small"
+        title={
+          <Space>
+            <SafetyCertificateOutlined />
+            <span>本会话已豁免的高危操作类别</span>
+          </Space>
+        }
+        extra={
+          <Button size="small" onClick={() => void handleResetGrants()} disabled={grants.length === 0}>
+            全部重置
+          </Button>
+        }
+      >
+        {grants.length > 0 ? (
+          <Flex wrap="wrap" gap={6}>
+            {grants.map((g) => (
+              <Tag key={g} color="warning">{g}</Tag>
+            ))}
+          </Flex>
+        ) : (
+          <Text type="secondary" style={{ fontSize: 12 }}>
+            当前无会话级豁免，所有高危操作都会弹出三档确认窗。
+          </Text>
+        )}
+      </Card>
+    </Space>
+  );
+}

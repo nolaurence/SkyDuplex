@@ -60,11 +60,12 @@ import {
 import brandLogoUrl from "../assets/logo.png";
 import { buildMiniCpmO55WsUrl, REALTIME_PRESETS } from "../realtime/manager";
 import { SidecarClient } from "../sidecar/client";
+import { DiagnosticsPanel } from "./DiagnosticsPanel";
 
 const { Sider, Content } = Layout;
 const { Title, Text } = Typography;
 
-type SettingsTab = "realtime" | "antigravity" | "local_models" | "permissions" | "general";
+type SettingsTab = "realtime" | "antigravity" | "local_models" | "diagnostics" | "permissions" | "general";
 
 const NAV_META: Record<SettingsTab, { label: string; subtitle: string }> = {
   realtime: {
@@ -73,11 +74,15 @@ const NAV_META: Record<SettingsTab, { label: string; subtitle: string }> = {
   },
   antigravity: {
     label: "执行大脑 (VLM)",
-    subtitle: "配置后台视觉推理模型与 Antigravity ACP 账号",
+    subtitle: "配置后台视觉推理模型、按需截屏与 Antigravity ACP 账号",
   },
   local_models: {
     label: "本地模型 (GGUF)",
-    subtitle: "管理零 PyTorch 本地推理引擎与量化模型下载",
+    subtitle: "管理零 PyTorch 本地推理引擎与量化模型下载（含 MiniCPM-o 5.5）",
+  },
+  diagnostics: {
+    label: "诊断与扩展",
+    subtitle: "分段延迟遥测、AgentBus 事件总线、SQLite 记忆与 MCP / Coding Agent",
   },
   permissions: {
     label: "系统权限",
@@ -748,6 +753,7 @@ function SettingsWindowInner({ isDark }: { isDark: boolean }) {
                 { key: "realtime", icon: <AudioOutlined />, label: "实时语音前台" },
                 { key: "antigravity", icon: <KeyOutlined />, label: "执行大脑 (VLM)" },
                 { key: "local_models", icon: <CloudDownloadOutlined />, label: "本地模型 (GGUF)" },
+                { key: "diagnostics", icon: <ApiOutlined />, label: "诊断与扩展" },
                 ...(isMacOS
                   ? [
                       {
@@ -1022,6 +1028,47 @@ function SettingsWindowInner({ isDark }: { isDark: boolean }) {
                       onChange={(checked) => setSettings((p) => ({ ...p, sendScreenFramesToRealtime: checked }))}
                     />
                   </Flex>
+
+                  <Divider style={{ margin: "14px 0" }} />
+
+                  <Space direction="vertical" size={12} style={{ width: "100%" }}>
+                    <Flex justify="space-between" align="center" gap={16}>
+                      <div>
+                        <div style={{ fontWeight: 500 }}>语音预连接（Preconnect）</div>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          悬停悬浮条时提前完成 WebSocket 握手（不开麦克风，空闲 60s 自动释放），唤醒零延迟
+                        </Text>
+                      </div>
+                      <Switch
+                        checked={settings.voicePreconnectEnabled}
+                        onChange={(checked) => setSettings((p) => ({ ...p, voicePreconnectEnabled: checked }))}
+                      />
+                    </Flex>
+                    <Flex justify="space-between" align="center" gap={16}>
+                      <div>
+                        <div style={{ fontWeight: 500 }}>推测性提前委派（Speculative Delegation）</div>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          长指令中途短停顿（1.8s）或连续发言（3s）时提前预热 Planner 并识别安全第一步
+                        </Text>
+                      </div>
+                      <Switch
+                        checked={settings.speculativeDelegationEnabled}
+                        onChange={(checked) => setSettings((p) => ({ ...p, speculativeDelegationEnabled: checked }))}
+                      />
+                    </Flex>
+                    <Flex justify="space-between" align="center" gap={16}>
+                      <div>
+                        <div style={{ fontWeight: 500 }}>无感会话轮转（Session Handoff）</div>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          上下文逼近上限时自动从 SQLite 拉取摘要并预热新连接，在自然停顿无缝切换，突破单次会话时长限制
+                        </Text>
+                      </div>
+                      <Switch
+                        checked={settings.sessionRotationEnabled}
+                        onChange={(checked) => setSettings((p) => ({ ...p, sessionRotationEnabled: checked }))}
+                      />
+                    </Flex>
+                  </Space>
                 </Form>
               </Card>
             )}
@@ -1177,6 +1224,54 @@ function SettingsWindowInner({ isDark }: { isDark: boolean }) {
                         </Typography.Link>
                       </Text>
                     )}
+                  </Space>
+                </Card>
+
+                <Card variant="outlined" title="CUA 感知与提速策略" style={{ marginTop: 16 }}>
+                  <Space direction="vertical" size={14} style={{ width: "100%" }}>
+                    <Flex justify="space-between" align="center" gap={16}>
+                      <div>
+                        <div style={{ fontWeight: 500 }}>按需截屏策略（Screenshot Mode）</div>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          auto：AX/UIA 控件树足够丰富时跳过冗余截屏以节省视觉 Token；always：每步均附带截屏；off：纯控件树模式
+                        </Text>
+                      </div>
+                      <Segmented
+                        value={settings.screenshotMode}
+                        onChange={(val) =>
+                          setSettings((p) => ({ ...p, screenshotMode: val as "always" | "auto" | "off" }))
+                        }
+                        options={[
+                          { label: "always", value: "always" },
+                          { label: "auto", value: "auto" },
+                          { label: "off", value: "off" },
+                        ]}
+                      />
+                    </Flex>
+                    <Flex justify="space-between" align="center" gap={16}>
+                      <div>
+                        <div style={{ fontWeight: 500 }}>启用动作组批处理（ops_group）</div>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          允许单次规划输出一组连贯原子操作（最多 16 步）并逐条校验回执，减少 VLM 往返次数
+                        </Text>
+                      </div>
+                      <Switch
+                        checked={settings.opsGroupEnabled}
+                        onChange={(checked) => setSettings((p) => ({ ...p, opsGroupEnabled: checked }))}
+                      />
+                    </Flex>
+                    <Flex justify="space-between" align="center" gap={16}>
+                      <div>
+                        <div style={{ fontWeight: 500 }}>后台 Planner 1-Token 预热</div>
+                        <Text type="secondary" style={{ fontSize: 12 }}>
+                          开口瞬间预热 VLM TLS 连接与系统提示词 Prefix Cache（正式规划开始时自动取消未完成预热）
+                        </Text>
+                      </div>
+                      <Switch
+                        checked={settings.plannerPrewarmEnabled}
+                        onChange={(checked) => setSettings((p) => ({ ...p, plannerPrewarmEnabled: checked }))}
+                      />
+                    </Flex>
                   </Space>
                 </Card>
               </>
@@ -1607,6 +1702,9 @@ function SettingsWindowInner({ isDark }: { isDark: boolean }) {
                 })}
               </>
             )}
+
+            {/* ==================== TAB 3.5: 诊断与扩展 ==================== */}
+            {tab === "diagnostics" && <DiagnosticsPanel client={clientRef.current} />}
 
             {/* ==================== TAB 4: macOS 系统权限校验 ==================== */}
             {tab === "permissions" && (

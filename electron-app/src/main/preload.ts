@@ -29,8 +29,8 @@ const api: ElectronBridgeAPI = {
   onCursorTarget: (cb) => subscribe("overlay:cursor", cb),
   openConfirmDialog: (req) => ipcRenderer.invoke("confirm:open", req),
   onConfirmPayload: (cb) => subscribe("confirm:payload", cb),
-  submitConfirmDecision: (confirmId, approved) =>
-    ipcRenderer.invoke("confirm:decide", { confirmId, approved }),
+  submitConfirmDecision: (confirmId, approved, decision) =>
+    ipcRenderer.invoke("confirm:decide", { confirmId, approved, decision }),
   onConfirmDecision: (cb) => subscribe("confirm:decided", cb),
   onHotkeyWake: (cb) => subscribe("hotkey:wake", cb),
   onHotkeyAbort: (cb) => subscribe("hotkey:abort", cb),

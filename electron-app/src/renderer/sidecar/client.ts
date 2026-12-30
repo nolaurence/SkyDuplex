@@ -1,9 +1,14 @@
 import type {
   AntigravityAuthStatus,
+  ApprovalDecision,
   ClientToSidecarMessage,
+  DiagnosticsBusSnapshot,
+  DiagnosticsMetricsSnapshot,
   LocalModelsResponse,
   SidecarDevicePermissions,
   SidecarToClientMessage,
+  TelemetryReportMessage,
+  ToolBridgeSnapshot,
 } from "../../shared/protocol";
 
 export type SidecarEventHandler = (msg: SidecarToClientMessage) => void;
@@ -126,13 +131,22 @@ export class SidecarClient {
     return true;
   }
 
-  sendUserIntent(text: string, mode: "fast" | "auto" = "auto", id?: string): string {
+  sendUserIntent(
+    text: string,
+    mode: "fast" | "auto" = "auto",
+    id?: string,
+    extra?: { kind?: "cua" | "coding" | "mcp"; agent?: string; callId?: string; traceId?: string }
+  ): string {
     const taskId = id || `task_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     this.send({
-      type: "user_intent",
+      type: extra?.kind && extra.kind !== "cua" ? "delegate_task" : "user_intent",
       id: taskId,
       text,
       mode,
+      kind: extra?.kind,
+      agent: extra?.agent,
+      callId: extra?.callId,
+      traceId: extra?.traceId,
       timestamp: Date.now(),
     });
     return taskId;
@@ -155,12 +169,21 @@ export class SidecarClient {
     });
   }
 
-  sendConfirmResponse(confirmId: string, approved: boolean): boolean {
+  sendConfirmResponse(confirmId: string, approved: boolean, decision?: ApprovalDecision): boolean {
     return this.send({
       type: "confirm_response",
       confirmId,
       approved,
+      decision,
     });
+  }
+
+  sendTelemetryReport(report: TelemetryReportMessage): boolean {
+    return this.send(report);
+  }
+
+  sendPrewarm(): boolean {
+    return this.send({ type: "prewarm" });
   }
 
   // -------------------- REST APIs --------------------
@@ -307,5 +330,68 @@ export class SidecarClient {
       throw new Error(`HTTP ${resp.status}`);
     }
     return (await resp.json()) as SidecarDevicePermissions;
+  }
+
+  async getDiagnosticsMetrics(limit = 30): Promise<DiagnosticsMetricsSnapshot> {
+    const resp = await fetch(`${this.baseUrl}/v1/diagnostics/metrics?limit=${limit}`);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return (await resp.json()) as DiagnosticsMetricsSnapshot;
+  }
+
+  async getDiagnosticsBus(limit = 40): Promise<DiagnosticsBusSnapshot> {
+    const resp = await fetch(`${this.baseUrl}/v1/diagnostics/bus?limit=${limit}`);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return (await resp.json()) as DiagnosticsBusSnapshot;
+  }
+
+  async searchForegroundMemory(query: string, limit = 8): Promise<{
+    query: string;
+    results: Array<{ source: string; title: string; text: string; score: number; createdAt: number }>;
+    stats: { dbPath: string; turns: number; summaries: number; receipts: number; profileKeys: number };
+  }> {
+    const resp = await fetch(
+      `${this.baseUrl}/v1/memory/search?q=${encodeURIComponent(query)}&limit=${limit}`
+    );
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return await resp.json();
+  }
+
+  async getToolBridgeStatus(): Promise<ToolBridgeSnapshot> {
+    const resp = await fetch(`${this.baseUrl}/v1/tools/bridge`);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return (await resp.json()) as ToolBridgeSnapshot;
+  }
+
+  async upsertMcpServer(payload: {
+    name: string;
+    command: string;
+    args: string[];
+    description?: string;
+    enabled?: boolean;
+  }): Promise<{ ok: boolean; error?: string } & Partial<ToolBridgeSnapshot>> {
+    const resp = await fetch(`${this.baseUrl}/v1/tools/mcp`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+    return await resp.json();
+  }
+
+  async deleteMcpServer(name: string): Promise<{ ok: boolean } & Partial<ToolBridgeSnapshot>> {
+    const resp = await fetch(`${this.baseUrl}/v1/tools/mcp/${encodeURIComponent(name)}`, {
+      method: "DELETE",
+    });
+    return await resp.json();
+  }
+
+  async getSafetyGrants(): Promise<{ grants: string[] }> {
+    const resp = await fetch(`${this.baseUrl}/v1/safety/grants`);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    return await resp.json();
+  }
+
+  async resetSafetyGrants(): Promise<{ ok: boolean; grants: string[] }> {
+    const resp = await fetch(`${this.baseUrl}/v1/safety/grants/reset`, { method: "POST" });
+    return await resp.json();
   }
 }

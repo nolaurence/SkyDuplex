@@ -107,6 +107,7 @@ You operate in TWO strictly separated modes indicated by the final user message 
      type "text"
      press KEY
      hotkey KEY+KEY
+     ops_group cmd1 ; cmd2 ; ...   (atomic multi-step batch of up to 16 sequential actions with per-step receipts, e.g. `ops_group click 420 180 ; type "hello" ; press enter`)
      wait MS
      escalate "brief reason (hand off immediately to slow planner with bash & memory recall tools)"
      noop

@@ -31,9 +31,11 @@ from typing import Any
 from .llama_omni_runner import (
     LlamaOmniRuntimeManager,
     build_cpp_server_command,
+    discover_local_o55_dir,
     kill_stale_listeners_on_port,
     locate_gguf_artifacts,
     pick_best_cuda_gpu,
+    verify_gguf_header,
 )
 
 _OFFLOAD_LAYERS_RE = re.compile(r"offloaded\s+(\d+)\s*/\s*(\d+)\s+layers", re.IGNORECASE)
@@ -224,6 +226,36 @@ class LocalModelSpec:
 
 
 LOCAL_OMNI_CATALOG: tuple[LocalModelSpec, ...] = (
+    LocalModelSpec(
+        id="minicpm-o-5.5",
+        name="MiniCPM-o 5.5 (Q4_K_M GGUF · 推荐)",
+        vendor="面壁智能 (OpenBMB)",
+        params="MiniCPM-o 5.5",
+        quant="Q4_K_M + F16 Omni + Token2Wav",
+        description="新一代端侧原生全双工全模态 GGUF 套件（支持原生 Tool Calling、全双工音视频流与本地目录自动探测；Apple Silicon 建议 32GB 统一内存，支持 ModelScope/HF 双源断点续传）。",
+        modalities=("audio", "video", "image", "text"),
+        full_duplex=True,
+        modelscope_repo="OpenBMB/MiniCPM-o-5_5-gguf",
+        huggingface_repo="openbmb/MiniCPM-o-5_5-gguf",
+        allow_patterns=(
+            "MiniCPM-o-5_5-Q4_K_M.gguf",
+            "model.gguf",
+            "audio/*.gguf",
+            "vision/*.gguf",
+            "tts/*.gguf",
+            "token2wav-gguf/*.gguf",
+            "configuration.json",
+            "README.md",
+        ),
+        ignore_patterns=("*.mlmodelc*", "*F16.gguf"),
+        estimated_disk_gb=23.0,
+        min_vram_gb=20.0,
+        recommended_vram_gb=32.0,
+        default_serve_port=8795,
+        protocol="llama_omni_duplex",
+        role="full_duplex_voice",
+        custom_repo_required=False,
+    ),
     LocalModelSpec(
         id="minicpm-o-4.5",
         name="MiniCPM-o 4.5 (GGUF)",
@@ -532,6 +564,10 @@ class LocalModelManager:
         legacy_dir = root / model_id
         if _is_gguf_model_ready(legacy_dir) and not gguf_dir.exists():
             return legacy_dir
+        if model_id == "minicpm-o-5.5" and not _is_gguf_model_ready(gguf_dir):
+            discovered = discover_local_o55_dir()
+            if discovered is not None:
+                return discovered
         return gguf_dir
 
     def set_models_root(self, new_root: str | Path, *, persist: bool = True) -> dict[str, Any]:

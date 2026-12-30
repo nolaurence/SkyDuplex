@@ -29,7 +29,7 @@ from ..actions.executor import (
     normalize_device_target,
 )
 from ..actions.parser import LineActionParser, match_instant_clear, match_instant_partial_prep, parse_action_line
-from ..actions.ui_tree import capture_active_ui_elements_text
+from ..actions.ui_tree import capture_active_ui_elements, capture_active_ui_elements_text
 from ..audio.asr import FastASR, make_asr
 from ..audio.vad import StreamingVAD, make_vad
 from ..config import AppConfig
@@ -408,32 +408,57 @@ class SkyDiveRuntime:
             build_system_prompt(self._resolved_target(), coord_space=self.cfg.agent.coord_space)
         )
 
-    async def _capture_ui_tree_note(self, frame: ScreenFrame | None) -> str:
-        """Capture compact active-window UI elements summary (silently returns '' on fallback)."""
-        if not self.cfg.agent.ui_tree_enabled or frame is None:
-            return ""
+    async def _capture_ui_tree_observation(
+        self,
+        frame: ScreenFrame | None,
+        *,
+        query: str = "",
+    ) -> tuple[str, bool]:
+        """Capture compact active-window UI elements summary with search-hit ranking.
+
+        Returns `(formatted_ui_note, is_dense_enough)`.
+        """
+        if not self.cfg.agent.ui_tree_enabled:
+            return "", False
         if self._ui_tree_provider is not None:
             try:
-                txt = self._ui_tree_provider(frame)
-                return str(txt or "").strip() + "\n" if txt else ""
+                txt = str(self._ui_tree_provider(frame) or "").strip()
+                if not txt:
+                    return "", False
+                control_lines = [ln for ln in txt.splitlines() if ln.lstrip().startswith("- ")]
+                return txt + "\n", len(control_lines) >= 6
             except Exception:
-                return ""
+                return "", False
         if self.cfg.agent.dry_run:
-            return ""
+            return "", False
         target = self._resolved_target()
         if target not in ("macos", "windows"):
-            return ""
+            return "", False
         try:
-            return await asyncio.to_thread(
-                capture_active_ui_elements_text,
+            snap = await asyncio.to_thread(
+                capture_active_ui_elements,
                 target=target,
                 max_nodes=self.cfg.agent.ui_tree_max_nodes,
                 timeout_ms=self.cfg.agent.ui_tree_timeout_ms,
+            )
+            if not snap.elements:
+                return "", False
+            text = snap.format_summary(
                 coord_space=self.cfg.agent.coord_space,
                 frame=frame,
+                max_nodes=self.cfg.agent.ui_tree_max_nodes,
+                query=query,
             )
+            return text, snap.is_dense_enough()
         except Exception:
+            return "", False
+
+    async def _capture_ui_tree_note(self, frame: ScreenFrame | None, *, query: str = "") -> str:
+        """Capture compact active-window UI elements summary (silently returns '' on fallback)."""
+        if frame is None and (self.cfg.agent.screenshot_mode or "always").strip().lower() == "always":
             return ""
+        note, _ = await self._capture_ui_tree_observation(frame, query=query)
+        return note
 
     def _build_default_executor(self) -> ActionExecutor:
         if self.cfg.agent.dry_run:
@@ -1308,6 +1333,26 @@ class SkyDiveRuntime:
                     recalled_history = ""
 
                 latest_attached = attach_extra_frames[-1] if attach_extra_frames else attach_frame
+                screenshot_mode = (self.cfg.agent.screenshot_mode or "always").strip().lower()
+                ui_note = ""
+                ui_dense = False
+                if not (step == 1 and (proactive_watch or early_partial or instant_clear)):
+                    ui_note, ui_dense = await self._capture_ui_tree_observation(latest_attached, query=goal)
+                if screenshot_mode == "off":
+                    attach_frame = None
+                    attach_extra_frames = []
+                    latest_attached = None
+                elif screenshot_mode == "auto" and ui_dense and not had_live_motion and step > 1:
+                    # Skip redundant screenshot upload when dense AX/UIA elements are available on follow-up steps
+                    attach_frame = None
+                    attach_extra_frames = []
+                    latest_attached = None
+                    fast_user_text = (
+                        f"{fast_user_text}\n"
+                        "[screenshot=auto: omitted screenshot because AX/UIA elements are dense; "
+                        "use exact @(X,Y) coordinates below]"
+                    )
+
                 if latest_attached is not None:
                     self._last_visual_seq_seen = latest_attached.seq
                     if (
@@ -1327,10 +1372,8 @@ class SkyDiveRuntime:
                             else:
                                 attach_frame = ruled
                             latest_attached = ruled
-                    if not (step == 1 and (proactive_watch or early_partial or instant_clear)):
-                        ui_note = await self._capture_ui_tree_note(latest_attached)
-                        if ui_note:
-                            fast_user_text = f"{fast_user_text}\n{ui_note.rstrip()}"
+                if ui_note:
+                    fast_user_text = f"{fast_user_text}\n{ui_note.rstrip()}"
                 post_action_stale_note = ""
                 ephemeral_probe = step == 1 and (proactive_watch or early_partial)
 
@@ -1397,6 +1440,61 @@ class SkyDiveRuntime:
                                 simulated=True,
                             )
                             step_results.append(res)
+                            continue
+                        if cmd.verb == "ops_group" and self.cfg.agent.ops_group_enabled:
+                            raw_steps = cmd.args.get("steps") or []
+                            max_grp = max(1, min(16, int(self.cfg.agent.ops_group_max_steps)))
+                            receipts: list[dict[str, Any]] = []
+                            for sub_idx, raw_sub in enumerate(raw_steps[:max_grp]):
+                                if self._cancel_event.is_set():
+                                    break
+                                if not isinstance(raw_sub, dict) or not isinstance(raw_sub.get("verb"), str):
+                                    continue
+                                sub_cmd = ActionCommand(
+                                    verb=str(raw_sub["verb"]).strip().lower(),
+                                    args=dict(raw_sub.get("args") or {}),
+                                    raw=str(raw_sub.get("raw") or raw_sub["verb"]),
+                                )
+                                await self._emit(
+                                    "action.emit",
+                                    step=step,
+                                    group_index=sub_idx,
+                                    raw=sub_cmd.raw,
+                                    verb=sub_cmd.verb,
+                                    args=sub_cmd.args,
+                                )
+                                if sub_cmd.verb == "wait":
+                                    t_w0 = time.perf_counter()
+                                    w_ms = max(20, min(int(sub_cmd.args.get("ms", 150)), 2000))
+                                    await asyncio.sleep(w_ms / 1000.0)
+                                    sub_res = ActionResult(
+                                        command=sub_cmd,
+                                        ok=True,
+                                        elapsed_ms=(time.perf_counter() - t_w0) * 1000.0,
+                                    )
+                                else:
+                                    sub_res = await self.executor.execute(sub_cmd, self._latest_frame)
+                                step_results.append(sub_res)
+                                receipts.append(
+                                    {
+                                        "index": sub_idx,
+                                        "raw": sub_cmd.raw,
+                                        "ok": sub_res.ok,
+                                        "elapsed_ms": round(sub_res.elapsed_ms, 1),
+                                        "error": sub_res.error,
+                                    }
+                                )
+                                await self._emit("action.result", step=step, group_index=sub_idx, **sub_res.to_dict())
+                                if sub_cmd.verb == "say" and str(sub_cmd.args.get("text", "")).strip():
+                                    await self._emit(
+                                        "assistant.reply",
+                                        step=step,
+                                        source="fast",
+                                        text=str(sub_cmd.args["text"]).strip(),
+                                    )
+                                if not sub_res.ok:
+                                    break
+                            await self._emit("ops_group.receipt", step=step, count=len(receipts), receipts=receipts)
                             continue
                         await self._emit("action.emit", step=step, raw=cmd.raw, verb=cmd.verb, args=cmd.args)
                         if cmd.verb == "wait":

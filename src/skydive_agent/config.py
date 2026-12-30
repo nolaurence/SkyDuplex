@@ -194,6 +194,11 @@ class AgentConfig:
     ui_tree_enabled: bool = True
     ui_tree_max_nodes: int = 80
     ui_tree_timeout_ms: int = 150
+    screenshot_mode: str = "always"  # "always" | "auto" (skip screenshot when AX/UIA is dense) | "off"
+    ops_group_enabled: bool = True
+    ops_group_max_steps: int = 16
+    planner_prewarm_enabled: bool = True
+    planner_prewarm_interval_s: float = 45.0
     # Windows DPI & Sidecar safety/frame stream defaults
     dpi_mode: str = "per_monitor_v2"
     safety_confirm_enabled: bool = True
@@ -331,6 +336,14 @@ def load_config(path: str | Path | None = None) -> AppConfig:
             cfg.agent.coord_space = cs_v
     if v := os.environ.get("SKYDIVE_UI_TREE"):
         cfg.agent.ui_tree_enabled = v.lower() in {"1", "true", "yes", "on"}
+    if v := os.environ.get("SKYDIVE_SCREENSHOT_MODE"):
+        sm_v = v.strip().lower()
+        if sm_v in ("always", "auto", "off"):
+            cfg.agent.screenshot_mode = sm_v
+    if v := os.environ.get("SKYDIVE_OPS_GROUP"):
+        cfg.agent.ops_group_enabled = v.lower() in {"1", "true", "yes", "on"}
+    if v := os.environ.get("SKYDIVE_PLANNER_PREWARM"):
+        cfg.agent.planner_prewarm_enabled = v.lower() in {"1", "true", "yes", "on"}
     if v := (os.environ.get("SKYDIVE_TARGET") or os.environ.get("SKYDIVE_DEVICE_TARGET")):
         cfg.agent.device_target = v.strip().lower()
     if v := (os.environ.get("SKYDIVE_ADB_SERIAL") or os.environ.get("ANDROID_SERIAL")):

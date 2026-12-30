@@ -447,6 +447,24 @@ class UnifiedDualModeLLM:
         self._uploaded_img_keys.update(newly_sent)
         return (time.perf_counter() - t0) * 1000.0
 
+    async def prewarm_planner(self, system_prompt: str) -> float:
+        """Send a minimal 1-token non-streaming warm-up to prime TLS & server system-prompt prefix cache."""
+        await self._ensure_dedup_probe()
+        payload = self.build_fast_action_payload(
+            [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": "[WARMUP]"},
+            ]
+        )
+        payload["stream"] = False
+        payload.pop("stream_options", None)
+        payload["max_tokens"] = 1
+        t0 = time.perf_counter()
+        resp = await self._client.post(self._endpoint(), headers=self._headers(), json=payload)
+        if resp.status_code >= 400:
+            raise RuntimeError(f"Planner prewarm HTTP {resp.status_code}: {resp.text[:160]}")
+        return (time.perf_counter() - t0) * 1000.0
+
     async def detect_max_model_len(self) -> int | None:
         """Query OpenAI-compatible `/v1/models` to read deployed server `max_model_len` (best-effort)."""
         try:

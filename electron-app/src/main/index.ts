@@ -292,11 +292,14 @@ if (!gotLock) {
       activeConfirmId = req.confirmId;
       windows?.openConfirmDialog(req);
     });
-    ipcMain.handle("confirm:decide", (_ev, data: { confirmId: string; approved: boolean }) => {
-      activeConfirmId = null;
-      windows?.closeConfirmDialog();
-      windows?.broadcast("confirm:decided", data);
-    });
+    ipcMain.handle(
+      "confirm:decide",
+      (_ev, data: { confirmId: string; approved: boolean; decision?: "allow_once" | "allow_session" | "deny" }) => {
+        activeConfirmId = null;
+        windows?.closeConfirmDialog();
+        windows?.broadcast("confirm:decided", data);
+      }
+    );
 
     const registerHotkeys = () => {
       registerGlobalHotkeys({
