@@ -8,11 +8,13 @@ import {
   Flex,
   Input,
   Row,
+  Segmented,
   Space,
   Tag,
   Typography,
 } from "antd";
 import {
+  ApiOutlined,
   DeleteOutlined,
   ExportOutlined,
   PlusOutlined,
@@ -55,10 +57,14 @@ export function DiagnosticsPanel({ client }: DiagnosticsPanelProps) {
     receipts: number;
   } | null>(null);
 
+  const [mcpTransport, setMcpTransport] = useState<"stdio" | "http">("stdio");
   const [mcpName, setMcpName] = useState("");
   const [mcpCommand, setMcpCommand] = useState("");
   const [mcpArgs, setMcpArgs] = useState("");
+  const [mcpUrl, setMcpUrl] = useState("");
   const [mcpSaving, setMcpSaving] = useState(false);
+  const [mcpProbing, setMcpProbing] = useState<string | null>(null);
+  const [mcpToolsPreview, setMcpToolsPreview] = useState<Record<string, string[]>>({});
 
   const refreshAll = async () => {
     setLoading(true);
@@ -98,23 +104,37 @@ export function DiagnosticsPanel({ client }: DiagnosticsPanelProps) {
   };
 
   const handleAddMcp = async () => {
-    if (!mcpName.trim() || !mcpCommand.trim()) return;
+    const cleanName = mcpName.trim();
+    if (!cleanName) return;
+    if (mcpTransport === "http" && !mcpUrl.trim()) return;
+    if (mcpTransport === "stdio" && !mcpCommand.trim()) return;
     setMcpSaving(true);
+    setError(null);
     try {
-      const parsedArgs = mcpArgs
-        .trim()
-        .split(/\s+/)
-        .filter(Boolean);
-      const res = await client.upsertMcpServer({
-        name: mcpName.trim(),
-        command: mcpCommand.trim(),
-        args: parsedArgs,
-        enabled: true,
-      });
+      const payload =
+        mcpTransport === "http"
+          ? {
+              name: cleanName,
+              transport: "http" as const,
+              url: mcpUrl.trim(),
+              enabled: true,
+            }
+          : {
+              name: cleanName,
+              transport: "stdio" as const,
+              command: mcpCommand.trim(),
+              args: mcpArgs
+                .trim()
+                .split(/\s+/)
+                .filter(Boolean),
+              enabled: true,
+            };
+      const res = await client.upsertMcpServer(payload);
       if (res.ok) {
         setMcpName("");
         setMcpCommand("");
         setMcpArgs("");
+        setMcpUrl("");
         await refreshAll();
       } else if (res.error) {
         setError(res.error);
@@ -124,8 +144,34 @@ export function DiagnosticsPanel({ client }: DiagnosticsPanelProps) {
     }
   };
 
+  const handleProbeMcpTools = async (name: string) => {
+    setMcpProbing(name);
+    setError(null);
+    try {
+      const res = await client.listMcpTools(name);
+      if (res.ok) {
+        setMcpToolsPreview((prev) => ({
+          ...prev,
+          [name]: (res.tools || []).map((t) => t.name).filter(Boolean),
+        }));
+        await refreshAll();
+      } else {
+        setError(res.error || `MCP (${name}) 工具探测失败`);
+      }
+    } catch (err) {
+      setError(`MCP (${name}) 工具探测失败：${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setMcpProbing(null);
+    }
+  };
+
   const handleDeleteMcp = async (name: string) => {
     await client.deleteMcpServer(name);
+    setMcpToolsPreview((prev) => {
+      const next = { ...prev };
+      delete next[name];
+      return next;
+    });
     await refreshAll();
   };
 
@@ -303,60 +349,133 @@ export function DiagnosticsPanel({ client }: DiagnosticsPanelProps) {
         </Flex>
 
         <Divider style={{ margin: "10px 0" }} />
-        <Text strong style={{ fontSize: 12 }}>stdio MCP Server 配置</Text>
-        <Space direction="vertical" size={8} style={{ width: "100%", marginTop: 8 }}>
-          {(bridge?.mcpServers || []).map((srv) => (
-            <Flex key={srv.name} justify="space-between" align="center">
-              <Space>
-                <Tag color={srv.commandFound ? "green" : "orange"}>{srv.name}</Tag>
-                <Text code>{`${srv.command} ${srv.args.join(" ")}`.trim()}</Text>
-              </Space>
-              <Button
-                size="small"
-                danger
-                icon={<DeleteOutlined />}
-                onClick={() => void handleDeleteMcp(srv.name)}
-              />
-            </Flex>
-          ))}
-          <Row gutter={8}>
-            <Col span={6}>
-              <Input
-                size="small"
-                placeholder="名称（如 fs）"
-                value={mcpName}
-                onChange={(e) => setMcpName(e.target.value)}
-              />
-            </Col>
-            <Col span={6}>
-              <Input
-                size="small"
-                placeholder="命令（如 npx）"
-                value={mcpCommand}
-                onChange={(e) => setMcpCommand(e.target.value)}
-              />
-            </Col>
-            <Col span={8}>
-              <Input
-                size="small"
-                placeholder="参数（空格分隔）"
-                value={mcpArgs}
-                onChange={(e) => setMcpArgs(e.target.value)}
-              />
-            </Col>
-            <Col span={4}>
-              <Button
-                size="small"
-                type="primary"
-                block
-                icon={<PlusOutlined />}
-                loading={mcpSaving}
-                onClick={() => void handleAddMcp()}
-              >
-                添加
-              </Button>
-            </Col>
-          </Row>
+        <Flex justify="space-between" align="center" style={{ marginBottom: 8 }}>
+          <Text strong style={{ fontSize: 12 }}>MCP Server 配置（stdio 常驻连接池 / Streamable HTTP & SSE）</Text>
+          <Segmented
+            size="small"
+            value={mcpTransport}
+            onChange={(val) => setMcpTransport(val === "http" ? "http" : "stdio")}
+            options={[
+              { label: "stdio", value: "stdio" },
+              { label: "HTTP / SSE", value: "http" },
+            ]}
+          />
+        </Flex>
+        <Space direction="vertical" size={8} style={{ width: "100%" }}>
+          {(bridge?.mcpServers || []).map((srv) => {
+            const isHttp = srv.transport === "http" || (!srv.command && Boolean(srv.url));
+            const targetText = isHttp
+              ? srv.url || "-"
+              : `${srv.command} ${(srv.args || []).join(" ")}`.trim();
+            const probedTools = mcpToolsPreview[srv.name];
+            return (
+              <div key={srv.name} style={{ width: "100%" }}>
+                <Flex justify="space-between" align="center" gap={8}>
+                  <Space size={6} wrap>
+                    <Tag color={srv.commandFound ? "green" : "orange"}>{srv.name}</Tag>
+                    <Tag color={isHttp ? "purple" : "blue"}>{isHttp ? "HTTP" : "stdio"}</Tag>
+                    {srv.pooled && <Tag color="cyan">常驻池在线</Tag>}
+                    <Text code>{targetText}</Text>
+                  </Space>
+                  <Space size={4}>
+                    <Button
+                      size="small"
+                      icon={<ApiOutlined />}
+                      loading={mcpProbing === srv.name}
+                      onClick={() => void handleProbeMcpTools(srv.name)}
+                    >
+                      探测
+                    </Button>
+                    <Button
+                      size="small"
+                      danger
+                      icon={<DeleteOutlined />}
+                      onClick={() => void handleDeleteMcp(srv.name)}
+                    />
+                  </Space>
+                </Flex>
+                {probedTools && (
+                  <div style={{ marginTop: 4, fontSize: 11.5 }}>
+                    <Text type="secondary">
+                      可用工具（{probedTools.length}）：
+                      {probedTools.length > 0 ? probedTools.join(", ") : "无"}
+                    </Text>
+                  </div>
+                )}
+              </div>
+            );
+          })}
+          {mcpTransport === "http" ? (
+            <Row gutter={8}>
+              <Col span={6}>
+                <Input
+                  size="small"
+                  placeholder="名称（如 docs）"
+                  value={mcpName}
+                  onChange={(e) => setMcpName(e.target.value)}
+                />
+              </Col>
+              <Col span={14}>
+                <Input
+                  size="small"
+                  placeholder="Streamable HTTP / SSE URL（如 http://127.0.0.1:3000/mcp）"
+                  value={mcpUrl}
+                  onChange={(e) => setMcpUrl(e.target.value)}
+                />
+              </Col>
+              <Col span={4}>
+                <Button
+                  size="small"
+                  type="primary"
+                  block
+                  icon={<PlusOutlined />}
+                  loading={mcpSaving}
+                  onClick={() => void handleAddMcp()}
+                >
+                  添加
+                </Button>
+              </Col>
+            </Row>
+          ) : (
+            <Row gutter={8}>
+              <Col span={6}>
+                <Input
+                  size="small"
+                  placeholder="名称（如 fs）"
+                  value={mcpName}
+                  onChange={(e) => setMcpName(e.target.value)}
+                />
+              </Col>
+              <Col span={6}>
+                <Input
+                  size="small"
+                  placeholder="命令（如 npx）"
+                  value={mcpCommand}
+                  onChange={(e) => setMcpCommand(e.target.value)}
+                />
+              </Col>
+              <Col span={8}>
+                <Input
+                  size="small"
+                  placeholder="参数（空格分隔）"
+                  value={mcpArgs}
+                  onChange={(e) => setMcpArgs(e.target.value)}
+                />
+              </Col>
+              <Col span={4}>
+                <Button
+                  size="small"
+                  type="primary"
+                  block
+                  icon={<PlusOutlined />}
+                  loading={mcpSaving}
+                  onClick={() => void handleAddMcp()}
+                >
+                  添加
+                </Button>
+              </Col>
+            </Row>
+          )}
         </Space>
       </Card>
 

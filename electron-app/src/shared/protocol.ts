@@ -459,9 +459,12 @@ export interface ToolBridgeSnapshot {
     name: string;
     command: string;
     args: string[];
+    url?: string;
+    transport?: "stdio" | "http" | string;
     enabled: boolean;
     description: string;
     commandFound: boolean;
+    pooled?: boolean;
   }>;
   codingAgents: Array<{
     id: string;

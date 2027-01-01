@@ -103,6 +103,8 @@ class SessionManager:
                     protected_session_ids=active_ids,
                 ),
                 frame_provider=self.base._frame_provider,
+                tool_bridge=getattr(self.base, "tool_bridge", None),
+                memory_store=getattr(self.base, "memory_store", None),
             )
             self._sessions[sid] = rt
         return rt
@@ -830,7 +832,7 @@ def create_app(cfg: AppConfig | None = None, *, runtime: SkyDiveRuntime | None =
             await ws.send_json(
                 {
                     "type": "error",
-                    "message": "本地全双工引擎 llama-omni-server 尚未启动，请先在设置页启动 MiniCPM-o 4.5 (GGUF)。",
+                    "message": "本地全双工引擎 llama-omni-server 尚未启动，请先在设置页启动 MiniCPM-o 5.5 / 4.5 (GGUF)。",
                 }
             )
             await ws.close(code=1011)

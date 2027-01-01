@@ -43,7 +43,7 @@ _AUDIO_IN_SR = 16000
 _AUDIO_OUT_SR = 24000
 _CHUNK_BYTES_1S = _AUDIO_IN_SR * 2  # 1.0s of 16kHz mono PCM16
 _MAX_BUFFERED_BYTES = _CHUNK_BYTES_1S * 3  # Cap backlog to 3s to prevent latency drift
-_TOOL_TAG_RE = re.compile(r"<tool>\s*(\{.*?\})\s*</tool>", re.DOTALL | re.IGNORECASE)
+_TOOL_TAG_RE = re.compile(r"<tool(?:_call)?>\s*(\{.*?\})\s*</tool(?:_call)?>", re.DOTALL | re.IGNORECASE)
 _WAV_IDX_RE = re.compile(r"wav_(\d+)")
 
 # Default duplex turn-taking tuning: gently raise `listen_prob_scale` from 1.0 to 1.12
@@ -509,7 +509,7 @@ class LocalOmniDuplexBridge:
                 "model_dir": str(self.model_dir),
                 "tts_bin_dir": str(tts_bin_dir),
                 "tts_gpu_layers": 100,
-                "token2wav_device": "gpu:0",
+                "token2wav_device": os.environ.get("SKYDIVE_TOKEN2WAV_DEVICE", "gpu:0"),
                 "output_dir": str(self._output_dir),
                 "voice_clone_prompt": voice_clone_prompt,
                 "assistant_prompt": assistant_prompt,
@@ -704,6 +704,37 @@ class LocalOmniDuplexBridge:
                             is_listen = bool(ev["is_listen"])
                         if "end_of_turn" in ev:
                             end_of_turn = bool(ev["end_of_turn"])
+                        # Support native structured FC events from MiniCPM-o 5.5 local servers
+                        structured_calls: list[Any] = []
+                        if isinstance(ev.get("tool_call"), dict):
+                            structured_calls.append(ev["tool_call"])
+                        if isinstance(ev.get("tool_calls"), list):
+                            structured_calls.extend(ev["tool_calls"])
+                        for sc in structured_calls:
+                            if not isinstance(sc, dict):
+                                continue
+                            fn = sc.get("function") if isinstance(sc.get("function"), dict) else sc
+                            cname = str(fn.get("name") or "").strip()
+                            if not cname:
+                                continue
+                            raw_args = fn.get("arguments")
+                            if isinstance(raw_args, str):
+                                try:
+                                    parsed_args = json.loads(raw_args)
+                                except json.JSONDecodeError:
+                                    parsed_args = {}
+                            elif isinstance(raw_args, dict):
+                                parsed_args = raw_args
+                            else:
+                                parsed_args = {}
+                            call_payload: dict[str, Any] = {
+                                "type": "tool_call",
+                                "name": cname,
+                                "arguments": parsed_args if isinstance(parsed_args, dict) else {},
+                            }
+                            if cid := sc.get("id") or sc.get("call_id"):
+                                call_payload["call_id"] = str(cid)
+                            await _emit(call_payload)
                         piece = ""
                         if isinstance(ev.get("text"), str) and ev["text"]:
                             piece = ev["text"]

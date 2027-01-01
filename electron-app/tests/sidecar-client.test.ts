@@ -216,5 +216,40 @@ describe("SidecarClient", () => {
 
     fetchMock.mockResolvedValueOnce({ ok: false, status: 500 });
     await expect(client.getDevicePermissions()).rejects.toThrow("HTTP 500");
+
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ ok: true, mcpServers: [] }),
+    });
+    await client.upsertMcpServer({
+      name: "docs",
+      transport: "http",
+      url: "http://127.0.0.1:3000/mcp",
+      enabled: true,
+    });
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "http://127.0.0.1:8790/v1/tools/mcp",
+      expect.objectContaining({
+        method: "POST",
+        body: JSON.stringify({
+          name: "docs",
+          transport: "http",
+          url: "http://127.0.0.1:3000/mcp",
+          enabled: true,
+        }),
+      })
+    );
+
+    fetchMock.mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ ok: true, server: "docs", tools: [{ name: "search_docs" }] }),
+    });
+    const toolsRes = await client.listMcpTools("docs");
+    expect(toolsRes.ok).toBe(true);
+    expect(toolsRes.tools?.[0]?.name).toBe("search_docs");
+    expect(fetchMock).toHaveBeenLastCalledWith(
+      "http://127.0.0.1:8790/v1/tools/mcp/docs/tools",
+      expect.objectContaining({ method: "POST" })
+    );
   });
 });

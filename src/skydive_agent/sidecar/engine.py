@@ -202,6 +202,8 @@ class SidecarSession:
                 protected_session_ids={base_runtime.session_id},
             ),
             frame_provider=self._provide_frame,
+            tool_bridge=self.tool_bridge,
+            memory_store=self.memory_store,
         )
         self.runtime.on_event(self._on_runtime_event)
 

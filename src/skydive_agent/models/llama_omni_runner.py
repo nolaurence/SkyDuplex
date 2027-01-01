@@ -16,9 +16,12 @@ import asyncio
 import hashlib
 import json
 import os
+import platform
 import shutil
+import stat
 import subprocess
 import sys
+import tarfile
 import threading
 import time
 import urllib.request
@@ -102,6 +105,8 @@ def validate_download_magic(filename: str, first_chunk: bytes, content_type: str
         return f"EXE 文件魔数校验失败（期望 MZ，实际 {first_chunk[:4]!r}）"
     if fname_low.endswith(".zip") and not first_chunk.startswith(b"PK"):
         return f"ZIP 文件魔数校验失败（期望 PK，实际 {first_chunk[:4]!r}）"
+    if fname_low.endswith((".tar.gz", ".tgz")) and not first_chunk.startswith(b"\x1f\x8b"):
+        return f"TAR.GZ 文件魔数校验失败（期望 GZIP，实际 {first_chunk[:4]!r}）"
     return None
 
 
@@ -349,11 +354,23 @@ def find_llama_omni_server(runtime_root: Path | None = None) -> Path | None:
     server_exe = _exe_name("llama-server")
     root = runtime_root or default_runtime_root()
 
-    # 1. Fast direct checks for our managed runtime dir & official Comni Inno Setup layout
+    # 1. Fast direct checks for our managed runtime dir, o55-duplex/cpm-harness & official Comni layouts
+    home = Path.home()
     direct_candidates: list[Path] = [
         root / "omni" / omni_exe,
         root / "omni" / server_exe,
+        home / "o55-duplex" / "bin" / omni_exe,
+        home / "o55-duplex" / omni_exe,
     ]
+    if sys.platform == "darwin":
+        direct_candidates.extend(
+            [
+                home / "Library" / "Caches" / "cpm-harness" / "o55" / "bin" / omni_exe,
+                home / "Library" / "Caches" / "cpm-harness" / "o55" / omni_exe,
+                Path("/opt/homebrew/bin") / omni_exe,
+                Path("/usr/local/bin") / omni_exe,
+            ]
+        )
     for cdir in _comni_install_dirs():
         direct_candidates.extend(
             [
@@ -610,7 +627,7 @@ def build_cpp_server_command(
     gpu_layers: int = 99,
     ctx_size: int = 16384,
 ) -> tuple[list[str] | None, str, str | None]:
-    """Build C++ `llama-omni-server` (for MiniCPM-o 4.5 full-duplex) or `llama-server` (for VLM GGUFs).
+    """Build C++ `llama-omni-server` (for MiniCPM-o 5.5 / 4.5 full-duplex) or `llama-server` (for VLM GGUFs).
 
     Returns `(cmd, engine_kind, error_message)`.
     """
@@ -628,15 +645,17 @@ def build_cpp_server_command(
     # Cap CPU threads (prevents 32~64 OpenMP threads from starving Windows UI & audio callbacks)
     cpu_threads = str(max(2, min(6, (os.cpu_count() or 8) // 4)))
 
-    # 1. MiniCPM-o 4.5 requires `llama-omni-server` (`OpenBMB/llama.cpp-omni`) for full-duplex `/v1/stream/*`
+    # 1. MiniCPM-o 5.5 / 4.5 require `llama-omni-server` (`OpenBMB/llama.cpp-omni`) for full-duplex `/v1/stream/*`
     #    Note: vision/audio/tts/projector are initialized dynamically via `POST /v1/stream/omni_init`!
-    if model_id == "minicpm-o-4.5":
+    if model_id in ("minicpm-o-5.5", "minicpm-o-4.5"):
         if omni_bin is None:
+            label = "MiniCPM-o 5.5" if model_id == "minicpm-o-5.5" else "MiniCPM-o 4.5"
             return (
                 None,
                 "none",
-                "MiniCPM-o 4.5 全双工语音需要 `llama-omni-server`（OpenBMB/llama.cpp-omni），"
-                "通用 `llama-server` 不支持全双工音频流。请先在上方点击「按需安装 llama-omni-server（全双工）」。",
+                f"{label} 全双工语音需要 `llama-omni-server`（OpenBMB/llama.cpp-omni），"
+                "通用 `llama-server` 不支持全双工音频流。请先在上方点击「安装 llama-omni-server」，"
+                "或在 macOS/Linux 上自行编译后通过 `SKYDIVE_LLAMA_OMNI_BIN` 指定路径。",
             )
         cmd = [
             str(omni_bin),
@@ -782,55 +801,205 @@ class LlamaOmniRuntimeManager:
                 pass
 
     @staticmethod
+    def _extract_archive(archive_path: Path, dest_dir: Path, filename: str) -> None:
+        low = filename.lower()
+        if low.endswith((".tar.gz", ".tgz")):
+            with tarfile.open(archive_path, "r:gz") as tf:
+                try:
+                    tf.extractall(dest_dir, filter="data")
+                except TypeError:
+                    tf.extractall(dest_dir)
+        else:
+            with zipfile.ZipFile(archive_path, "r") as zf:
+                zf.extractall(dest_dir)
+
+    @staticmethod
+    def _ensure_executable(path: Path) -> None:
+        if sys.platform != "win32" and path.is_file():
+            try:
+                mode = path.stat().st_mode
+                path.chmod(mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+            except OSError:
+                pass
+
+    @staticmethod
     def _resolve_llama_cpp_win_assets(backend: str) -> tuple[str, list[tuple[str, str]]]:
         """Resolve Windows x64 CUDA or Vulkan prebuilt zip URLs from official `ggml-org/llama.cpp`."""
         with httpx.Client(timeout=20.0, follow_redirects=True, headers={"User-Agent": "SkyDuplex/0.0.2"}) as client:
             resp = client.get(LLAMA_CPP_RELEASES_API)
             resp.raise_for_status()
             releases = resp.json()
+        return LlamaOmniRuntimeManager._pick_llama_cpp_assets_from_releases(
+            releases, backend=backend, plat="win32", arch="x86_64"
+        )
 
+    @staticmethod
+    def _pick_llama_cpp_assets_from_releases(
+        releases: list[dict[str, Any]],
+        *,
+        backend: str,
+        plat: str | None = None,
+        arch: str | None = None,
+    ) -> tuple[str, list[tuple[str, str]]]:
+        cur_plat = plat or sys.platform
+        cur_arch = (arch or platform.machine() or "").lower()
+        is_arm64 = cur_arch in ("arm64", "aarch64")
         prefer = "vulkan" if backend.strip().lower() == "vulkan" else "cuda"
+
         for rel in releases:
             assets = rel.get("assets") or []
             tag = str(rel.get("tag_name") or "")
-            if prefer == "vulkan":
+            if cur_plat == "win32":
+                if prefer == "vulkan":
+                    for a in assets:
+                        name = str(a.get("name") or "")
+                        low = name.lower()
+                        if "win" in low and "vulkan" in low and "x64" in low and low.endswith(".zip"):
+                            return tag, [(name, str(a["browser_download_url"]))]
+                else:
+                    main_zip: tuple[str, str] | None = None
+                    cudart_zip: tuple[str, str] | None = None
+                    for a in assets:
+                        name = str(a.get("name") or "")
+                        low = name.lower()
+                        if not (low.endswith(".zip") and "win" in low and "x64" in low and "cuda" in low):
+                            continue
+                        if low.startswith("cudart-") and "12.4" in low:
+                            cudart_zip = (name, str(a["browser_download_url"]))
+                        elif low.startswith("llama-") and "12.4" in low:
+                            main_zip = (name, str(a["browser_download_url"]))
+                    if main_zip is None:
+                        for a in assets:
+                            name = str(a.get("name") or "")
+                            low = name.lower()
+                            if (
+                                low.endswith(".zip")
+                                and "win" in low
+                                and "x64" in low
+                                and "cuda" in low
+                                and low.startswith("llama-")
+                            ):
+                                main_zip = (name, str(a["browser_download_url"]))
+                                break
+                    if cudart_zip is None and main_zip is not None:
+                        for a in assets:
+                            name = str(a.get("name") or "")
+                            low = name.lower()
+                            if (
+                                low.endswith(".zip")
+                                and "win" in low
+                                and "x64" in low
+                                and "cuda" in low
+                                and low.startswith("cudart-")
+                            ):
+                                cudart_zip = (name, str(a["browser_download_url"]))
+                                break
+                    if main_zip is not None:
+                        picked = [main_zip]
+                        if cudart_zip is not None:
+                            picked.append(cudart_zip)
+                        return tag, picked
+            elif cur_plat == "darwin":
+                arch_tok = "arm64" if is_arm64 else "x64"
                 for a in assets:
                     name = str(a.get("name") or "")
                     low = name.lower()
-                    if "win" in low and "vulkan" in low and "x64" in low and low.endswith(".zip"):
+                    if (
+                        low.startswith("llama-")
+                        and "macos" in low
+                        and arch_tok in low
+                        and low.endswith((".zip", ".tar.gz", ".tgz"))
+                    ):
                         return tag, [(name, str(a["browser_download_url"]))]
             else:
-                main_zip: tuple[str, str] | None = None
-                cudart_zip: tuple[str, str] | None = None
+                arch_tok = "arm64" if is_arm64 else "x64"
+                fallback_linux: tuple[str, str] | None = None
                 for a in assets:
                     name = str(a.get("name") or "")
                     low = name.lower()
-                    if not (low.endswith(".zip") and "win" in low and "x64" in low and "cuda" in low):
+                    if not (
+                        low.startswith("llama-")
+                        and ("ubuntu" in low or "linux" in low)
+                        and arch_tok in low
+                        and low.endswith((".zip", ".tar.gz", ".tgz"))
+                    ):
                         continue
-                    if low.startswith("cudart-") and "12.4" in low:
-                        cudart_zip = (name, str(a["browser_download_url"]))
-                    elif low.startswith("llama-") and "12.4" in low:
-                        main_zip = (name, str(a["browser_download_url"]))
-                if main_zip is None:
-                    for a in assets:
-                        name = str(a.get("name") or "")
-                        low = name.lower()
-                        if low.endswith(".zip") and "win" in low and "x64" in low and "cuda" in low and low.startswith("llama-"):
-                            main_zip = (name, str(a["browser_download_url"]))
-                            break
-                if cudart_zip is None and main_zip is not None:
-                    for a in assets:
-                        name = str(a.get("name") or "")
-                        low = name.lower()
-                        if low.endswith(".zip") and "win" in low and "x64" in low and "cuda" in low and low.startswith("cudart-"):
-                            cudart_zip = (name, str(a["browser_download_url"]))
-                            break
-                if main_zip is not None:
-                    picked = [main_zip]
-                    if cudart_zip is not None:
-                        picked.append(cudart_zip)
-                    return tag, picked
-        raise RuntimeError(f"未在官方发布列表找到 Windows x64 {prefer.upper()} 预编译压缩包")
+                    if prefer == "vulkan" and "vulkan" in low:
+                        return tag, [(name, str(a["browser_download_url"]))]
+                    if prefer != "vulkan" and "vulkan" not in low:
+                        return tag, [(name, str(a["browser_download_url"]))]
+                    if fallback_linux is None:
+                        fallback_linux = (name, str(a["browser_download_url"]))
+                if fallback_linux is not None:
+                    return tag, [fallback_linux]
+
+        if cur_plat == "win32":
+            raise RuntimeError(f"未在官方发布列表找到 Windows x64 {prefer.upper()} 预编译压缩包")
+        raise RuntimeError(f"未在 ggml-org/llama.cpp 发布列表找到 {cur_plat} ({cur_arch}) 预编译包")
+
+    @staticmethod
+    def _resolve_llama_cpp_assets(backend: str) -> tuple[str, list[tuple[str, str]]]:
+        """Resolve platform-appropriate prebuilt archive URLs from official `ggml-org/llama.cpp`."""
+        with httpx.Client(timeout=20.0, follow_redirects=True, headers={"User-Agent": "SkyDuplex/0.0.2"}) as client:
+            resp = client.get(LLAMA_CPP_RELEASES_API)
+            resp.raise_for_status()
+            releases = resp.json()
+        return LlamaOmniRuntimeManager._pick_llama_cpp_assets_from_releases(releases, backend=backend)
+
+    @staticmethod
+    def _pick_omni_asset_from_release(
+        rel: dict[str, Any],
+        *,
+        plat: str | None = None,
+        arch: str | None = None,
+    ) -> tuple[str, str, str]:
+        cur_plat = plat or sys.platform
+        cur_arch = (arch or platform.machine() or "").lower()
+        is_arm64 = cur_arch in ("arm64", "aarch64")
+        tag = str(rel.get("tag_name") or "")
+        assets = rel.get("assets") or []
+
+        if cur_plat == "win32":
+            for a in assets:
+                name = str(a.get("name") or "")
+                low = name.lower()
+                if "win64" in low and low.endswith(".zip"):
+                    return tag, name, str(a["browser_download_url"])
+            for a in assets:
+                name = str(a.get("name") or "")
+                low = name.lower()
+                if "win64" in low and low.endswith(".exe"):
+                    return tag, name, str(a["browser_download_url"])
+            raise RuntimeError("未在 tc-mb/llama.cpp-omni 最新 Release 中找到 Windows x64 预编译包")
+
+        if cur_plat == "darwin":
+            arch_pref = "arm64" if is_arm64 else "x64"
+            candidates: list[tuple[int, str, str]] = []
+            for a in assets:
+                name = str(a.get("name") or "")
+                low = name.lower()
+                if any(k in low for k in ("macos", "darwin", "osx")) and low.endswith((".zip", ".tar.gz", ".tgz")):
+                    score = 2 if arch_pref in low else 1
+                    candidates.append((score, name, str(a["browser_download_url"])))
+            if candidates:
+                candidates.sort(key=lambda x: x[0], reverse=True)
+                _, name, url = candidates[0]
+                return tag, name, url
+            raise RuntimeError(
+                "上游 tc-mb/llama.cpp-omni 最新 Release 暂未提供 macOS 预编译包。"
+                "请在 Apple Silicon/macOS 上参考 OpenBMB/llama.cpp-omni 编译 `llama-omni-server`，"
+                "或将已有二进制路径配置到环境变量 `SKYDIVE_LLAMA_OMNI_BIN`（或放入 ~/o55-duplex/bin/）后点击刷新。"
+            )
+
+        for a in assets:
+            name = str(a.get("name") or "")
+            low = name.lower()
+            if ("linux" in low or "ubuntu" in low) and low.endswith((".zip", ".tar.gz", ".tgz")):
+                return tag, name, str(a["browser_download_url"])
+        raise RuntimeError(
+            f"上游 tc-mb/llama.cpp-omni 最新 Release 暂未提供 {cur_plat} ({cur_arch}) 预编译包，"
+            "请自行编译 OpenBMB/llama.cpp-omni 并通过 `SKYDIVE_LLAMA_OMNI_BIN` 指定路径。"
+        )
 
     @staticmethod
     def _resolve_omni_win_asset() -> tuple[str, str, str]:
@@ -839,19 +1008,16 @@ class LlamaOmniRuntimeManager:
             resp = client.get(OMNI_RELEASES_API)
             resp.raise_for_status()
             rel = resp.json()
-        tag = str(rel.get("tag_name") or "")
-        assets = rel.get("assets") or []
-        for a in assets:
-            name = str(a.get("name") or "")
-            low = name.lower()
-            if "win64" in low and low.endswith(".zip"):
-                return tag, name, str(a["browser_download_url"])
-        for a in assets:
-            name = str(a.get("name") or "")
-            low = name.lower()
-            if "win64" in low and low.endswith(".exe"):
-                return tag, name, str(a["browser_download_url"])
-        raise RuntimeError("未在 tc-mb/llama.cpp-omni 最新 Release 中找到 Windows x64 预编译包")
+        return LlamaOmniRuntimeManager._pick_omni_asset_from_release(rel, plat="win32", arch="x86_64")
+
+    @staticmethod
+    def _resolve_omni_asset() -> tuple[str, str, str]:
+        """Resolve latest `tc-mb/llama.cpp-omni` package for the current OS/architecture."""
+        with httpx.Client(timeout=20.0, follow_redirects=True, headers={"User-Agent": "SkyDuplex/0.0.2"}) as client:
+            resp = client.get(OMNI_RELEASES_API)
+            resp.raise_for_status()
+            rel = resp.json()
+        return LlamaOmniRuntimeManager._pick_omni_asset_from_release(rel)
 
     def _download_file(
         self,
@@ -891,7 +1057,7 @@ class LlamaOmniRuntimeManager:
         )
 
     def _install_llama_cpp_sync(self, backend: str) -> None:
-        tag, asset_list = self._resolve_llama_cpp_win_assets(backend)
+        tag, asset_list = self._resolve_llama_cpp_assets(backend)
         self._emit(tag=tag, message=f"已定位 llama-server {tag}（共 {len(asset_list)} 个包），开始下载...")
 
         cache_dir = self.runtime_root / ".dl_cache"
@@ -907,32 +1073,33 @@ class LlamaOmniRuntimeManager:
             for idx, (fname, url) in enumerate(asset_list):
                 if self._cancel_ev.is_set():
                     raise RuntimeError("cancelled")
-                zip_path = cache_dir / f"{fname}.part"
+                archive_path = cache_dir / f"{fname}.part"
                 span = 0.85 / total_assets
                 self._download_file(
                     url,
-                    zip_path,
+                    archive_path,
                     filename=fname,
                     progress_start=0.05 + idx * span,
                     progress_span=span * 0.85,
                     label=f"{fname} ({idx + 1}/{total_assets})",
                 )
-                downloaded_parts.append(zip_path)
+                downloaded_parts.append(archive_path)
                 self._emit(message=f"正在解压 ({idx + 1}/{total_assets}) {fname} ...")
-                with zipfile.ZipFile(zip_path, "r") as zf:
-                    zf.extractall(staging_dir)
+                self._extract_archive(archive_path, staging_dir, fname)
 
             # Strictly verify binary + required CUDA runtime DLLs BEFORE moving out of staging!
             exe_name = _exe_name("llama-server")
             found_exe = next((p for p in staging_dir.rglob(exe_name) if p.is_file()), None)
             if found_exe is None:
                 raise RuntimeError("解压完成但未找到 llama-server 可执行文件")
+            self._ensure_executable(found_exe)
             # Flatten nested DLLs next to llama-server.exe if cudart extracted to a subfolder
-            for dll in staging_dir.rglob("*.dll"):
-                if dll.parent != found_exe.parent:
-                    shutil.copy2(dll, found_exe.parent / dll.name)
-            if backend == "cuda" and not _verify_cuda_dlls_if_needed(found_exe):
-                raise RuntimeError("CUDA 运行库不完整（缺少 cudart64 / cublas64 DLL），已回滚")
+            if sys.platform == "win32":
+                for dll in staging_dir.rglob("*.dll"):
+                    if dll.parent != found_exe.parent:
+                        shutil.copy2(dll, found_exe.parent / dll.name)
+                if backend == "cuda" and not _verify_cuda_dlls_if_needed(found_exe):
+                    raise RuntimeError("CUDA 运行库不完整（缺少 cudart64 / cublas64 DLL），已回滚")
 
             shutil.rmtree(final_dir, ignore_errors=True)
             staging_dir.rename(final_dir)
@@ -966,7 +1133,7 @@ class LlamaOmniRuntimeManager:
 
     def _install_llama_omni_sync(self) -> None:
         seven_zip = _find_7z_executable()
-        tag, fname, url = self._resolve_omni_win_asset()
+        tag, fname, url = self._resolve_omni_asset()
         self._emit(tag=tag, message=f"已定位 OpenBMB/llama.cpp-omni {tag} ({fname})，开始下载...")
 
         cache_dir = self.runtime_root / ".dl_cache"
@@ -988,14 +1155,13 @@ class LlamaOmniRuntimeManager:
                 progress_span=0.72,
                 label=fname,
             )
-            self._emit(progress=0.80, message=f"正在从 {fname} 提取全双工引擎与 CUDA/Omni 依赖库...")
+            self._emit(progress=0.80, message=f"正在从 {fname} 提取全双工引擎与依赖库...")
 
             omni_exe: Path | None = None
             active_extract_root = extract_dir
 
-            if fname.lower().endswith(".zip"):
-                with zipfile.ZipFile(pkg_path, "r") as zf:
-                    zf.extractall(extract_dir)
+            if fname.lower().endswith((".zip", ".tar.gz", ".tgz")):
+                self._extract_archive(pkg_path, extract_dir, fname)
                 omni_exe = self._find_extracted_omni_binary(extract_dir)
             else:
                 # Step A: try 7z first when available (works for NSIS / 7z-SFX archives)
@@ -1051,24 +1217,31 @@ class LlamaOmniRuntimeManager:
                         )
 
             if omni_exe is None:
-                raise RuntimeError("已解包 Comni 安装包，但未在其中找到 llama-omni-server.exe / llama-server.exe（含 omni.dll）")
+                raise RuntimeError("已解包安装包，但未在其中找到 llama-omni-server / llama-server（含 omni 动态库）")
 
-            self._emit(progress=0.92, message="正在整理可执行文件与全部动态链接库（含 omni.dll / CUDA DLL）...")
+            self._emit(progress=0.92, message="正在整理可执行文件与全部动态链接库...")
             out_dir = staging_dir / "ready"
             out_dir.mkdir(parents=True, exist_ok=True)
             src_bin_dir = omni_exe.parent
-            # Copy the binary (normalized to llama-omni-server.exe) + all sibling DLLs (including omni.dll)
+            # Copy the binary (normalized to llama-omni-server[.exe]) + all sibling shared libs
             dst_exe = out_dir / _exe_name("llama-omni-server")
             shutil.copy2(omni_exe, dst_exe)
-            for sibling in src_bin_dir.glob("*.dll"):
-                shutil.copy2(sibling, out_dir / sibling.name)
-            # Also collect any omni/CUDA/runtime DLLs placed in sibling dirs inside the extracted tree
-            for dll in active_extract_root.rglob("*.dll"):
-                low = dll.name.lower()
-                if any(k in low for k in ("omni", "ggml", "llama", "cudart", "cublas", "vulkan", "vcruntime", "msvcp", "omp")):
-                    target_dll = out_dir / dll.name
-                    if not target_dll.exists():
-                        shutil.copy2(dll, target_dll)
+            self._ensure_executable(dst_exe)
+            lib_globs = ("*.dll",) if sys.platform == "win32" else ("*.dylib", "*.so*")
+            for pattern in lib_globs:
+                for sibling in src_bin_dir.glob(pattern):
+                    if sibling.is_file():
+                        shutil.copy2(sibling, out_dir / sibling.name)
+            # Also collect any omni/CUDA/runtime shared libs placed in sibling dirs inside the extracted tree
+            for pattern in lib_globs:
+                for lib in active_extract_root.rglob(pattern):
+                    if not lib.is_file():
+                        continue
+                    low = lib.name.lower()
+                    if any(k in low for k in ("omni", "ggml", "llama", "cudart", "cublas", "vulkan", "vcruntime", "msvcp", "omp")):
+                        target_lib = out_dir / lib.name
+                        if not target_lib.exists():
+                            shutil.copy2(lib, target_lib)
 
             if not _verify_cuda_dlls_if_needed(dst_exe):
                 raise RuntimeError("提取的 llama-omni-server 缺少必需的 CUDA 运行库 DLL")

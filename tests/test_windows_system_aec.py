@@ -156,7 +156,13 @@ def test_windows_system_aec_live_source_capture() -> None:
     received: list[bytes] = []
     cap = WindowsSystemAecCapture(WindowsAecConfig(sample_rate=16000, chunk_ms=40))
     try:
-        cap.start(received.append, timeout_s=4.0)
+        try:
+            cap.start(received.append, timeout_s=4.0)
+        except RuntimeError as exc:
+            msg = str(exc).lower()
+            if any(tok in msg for tok in ("0x80070490", "0x88890004", "0x8889000f", "no audio", "not found")):
+                pytest.skip(f"No physical audio capture/render endpoint in this Windows runner: {exc}")
+            raise
         deadline = time.monotonic() + 2.5
         while len(received) < 3 and time.monotonic() < deadline:
             time.sleep(0.02)

@@ -188,6 +188,8 @@ class SkydiveAppSession:
             ),
             frame_provider=self._provide_latest_frame,
             fresh_frame_provider=self._capture_fresh_frame,
+            tool_bridge=getattr(base_runtime, "tool_bridge", None),
+            memory_store=getattr(base_runtime, "memory_store", None),
         )
         self.runtime.on_event(self._on_runtime_event)
 

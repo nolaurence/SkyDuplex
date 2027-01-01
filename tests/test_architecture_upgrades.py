@@ -335,3 +335,146 @@ def test_tool_bridge_and_diagnostics_api_endpoints(tmp_path: Path) -> None:
         r_gr = client.get("/v1/safety/grants")
         assert r_gr.status_code == 200
         assert r_gr.json()["grants"] == []
+
+
+def test_minicpm_o55_uses_llama_omni_server_and_cross_platform_assets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from skydive_agent.models.llama_omni_runner import (
+        LlamaOmniRuntimeManager,
+        build_cpp_server_command,
+        validate_download_magic,
+    )
+
+    model_dir = tmp_path / "o55_model"
+    model_dir.mkdir()
+    (model_dir / "MiniCPM-o-5_5-Q4_K_M.gguf").write_bytes(b"GGUF\x03\x00\x00\x00weights")
+
+    rt_root = tmp_path / "runtime"
+    (rt_root / "omni").mkdir(parents=True)
+    (rt_root / "llama-cpp").mkdir(parents=True)
+    # Create only plain llama-server first: minicpm-o-5.5 must NOT fall back to plain llama-server
+    plain_srv = rt_root / "llama-cpp" / ("llama-server.exe" if __import__("sys").platform == "win32" else "llama-server")
+    plain_srv.write_bytes(b"binary")
+    monkeypatch.delenv("SKYDIVE_LLAMA_OMNI_BIN", raising=False)
+    monkeypatch.setattr("shutil.which", lambda _name: None)
+
+    cmd_missing, kind_missing, err_missing = build_cpp_server_command(
+        "minicpm-o-5.5", model_dir, runtime_root=rt_root
+    )
+    assert cmd_missing is None
+    assert kind_missing == "none"
+    assert err_missing and "MiniCPM-o 5.5" in err_missing
+
+    # Now provide llama-omni-server: minicpm-o-5.5 must launch with engine_kind == "llama.cpp-omni"
+    omni_exe = rt_root / "omni" / ("llama-omni-server.exe" if __import__("sys").platform == "win32" else "llama-omni-server")
+    omni_exe.write_bytes(b"binary")
+    cmd_ok, kind_ok, err_ok = build_cpp_server_command("minicpm-o-5.5", model_dir, runtime_root=rt_root, port=8795)
+    assert err_ok is None
+    assert kind_ok == "llama.cpp-omni"
+    assert cmd_ok is not None and str(omni_exe) == cmd_ok[0]
+
+    # Cross-platform asset picking for macOS arm64 & Linux x64
+    fake_releases = [
+        {
+            "tag_name": "b9999",
+            "assets": [
+                {"name": "llama-b9999-bin-macos-arm64.tar.gz", "browser_download_url": "https://example.com/mac.tar.gz"},
+                {"name": "llama-b9999-bin-ubuntu-x64.tar.gz", "browser_download_url": "https://example.com/lin.tar.gz"},
+                {"name": "llama-b9999-bin-win-cuda-12.4-x64.zip", "browser_download_url": "https://example.com/win.zip"},
+            ],
+        }
+    ]
+    tag_mac, mac_assets = LlamaOmniRuntimeManager._pick_llama_cpp_assets_from_releases(
+        fake_releases, backend="cuda", plat="darwin", arch="arm64"
+    )
+    assert tag_mac == "b9999" and mac_assets[0][0].endswith("macos-arm64.tar.gz")
+
+    tag_lin, lin_assets = LlamaOmniRuntimeManager._pick_llama_cpp_assets_from_releases(
+        fake_releases, backend="cuda", plat="linux", arch="x86_64"
+    )
+    assert tag_lin == "b9999" and lin_assets[0][0].endswith("ubuntu-x64.tar.gz")
+
+    win_only_omni = {
+        "tag_name": "v1.0",
+        "assets": [{"name": "Comni-Setup-win64.exe", "browser_download_url": "https://example.com/comni.exe"}],
+    }
+    with pytest.raises(RuntimeError, match="macOS"):
+        LlamaOmniRuntimeManager._pick_omni_asset_from_release(win_only_omni, plat="darwin", arch="arm64")
+
+    assert validate_download_magic("llama-macos.tar.gz", b"\x1f\x8b\x08\x00rest") is None
+    assert validate_download_magic("llama-macos.tar.gz", b"not-gzip") is not None
+
+
+def test_omni_bridge_supports_o55_tool_call_tags_and_structured_sse(tmp_path: Path) -> None:
+    import httpx
+    from skydive_agent.models.omni_bridge import LocalOmniDuplexBridge, extract_tool_calls
+
+    parsed = extract_tool_calls('<tool_call>{"name": "run_cua", "arguments": {"intent": "打开设置"}}</tool_call>')
+    assert parsed == [{"name": "run_cua", "arguments": {"intent": "打开设置"}}]
+
+    async def _run() -> None:
+        def _handler(request: httpx.Request) -> httpx.Response:
+            if request.url.path == "/v1/stream/prefill":
+                return httpx.Response(200, json={"ok": True})
+            if request.url.path == "/v1/stream/decode":
+                sse = (
+                    'data: {"is_listen": false, "end_of_turn": false, "tool_calls": '
+                    '[{"id": "tc_o55_1", "function": {"name": "delegate_task", '
+                    '"arguments": "{\\"message\\":\\"run tests\\",\\"kind\\":\\"coding\\"}"}}]}\n'
+                    'data: {"is_listen": false, "end_of_turn": true, "text": "好的"}\n'
+                    "data: [DONE]\n"
+                )
+                return httpx.Response(200, text=sse, headers={"content-type": "text/event-stream"})
+            return httpx.Response(404)
+
+        client = httpx.AsyncClient(transport=httpx.MockTransport(_handler))
+        bridge = LocalOmniDuplexBridge(
+            ws=None,  # type: ignore[arg-type]
+            server_base_url="http://127.0.0.1:8795",
+            model_dir=tmp_path,
+            model_id="minicpm-o-5.5",
+            http_client=client,
+        )
+        bridge._use_tts = False
+        try:
+            events = await bridge._step_chunk(b"\x00" * 32000, None)
+            tc_events = [e for e in events if e.get("type") == "tool_call"]
+            assert len(tc_events) == 1
+            assert tc_events[0]["name"] == "delegate_task"
+            assert tc_events[0]["call_id"] == "tc_o55_1"
+            assert tc_events[0]["arguments"] == {"message": "run tests", "kind": "coding"}
+        finally:
+            await client.aclose()
+
+    asyncio.run(_run())
+
+
+def test_sidecar_and_session_manager_propagate_tool_bridge_and_memory_store(tmp_path: Path) -> None:
+    from skydive_agent.api.server import SessionManager
+    from skydive_agent.sidecar.engine import SidecarSession
+
+    cfg = AppConfig()
+    cfg.context.runs_dir = str(tmp_path / "runs")
+    cfg.agent.dry_run = True
+
+    tb = ExternalToolBridge(config_path=tmp_path / "mcp.json")
+    ms = ForegroundMemoryStore(tmp_path / "fg.sqlite3")
+    try:
+        base_rt = SkyDiveRuntime(cfg, tool_bridge=tb, memory_store=ms)
+        sess = SidecarSession(
+            ws=None,  # type: ignore[arg-type]
+            base_runtime=base_rt,
+            tool_bridge=tb,
+            memory_store=ms,
+        )
+        assert sess.runtime.tool_bridge is tb
+        assert sess.runtime.memory_store is ms
+
+        mgr = SessionManager(base_rt)
+        child_rt = mgr.get("child_session_1")
+        assert child_rt.tool_bridge is tb
+        assert child_rt.memory_store is ms
+    finally:
+        ms.close()
+

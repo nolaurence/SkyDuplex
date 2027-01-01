@@ -396,8 +396,11 @@ export class SidecarClient {
 
   async upsertMcpServer(payload: {
     name: string;
-    command: string;
-    args: string[];
+    transport?: "stdio" | "http";
+    command?: string;
+    args?: string[];
+    url?: string;
+    headers?: Record<string, string>;
     description?: string;
     enabled?: boolean;
   }): Promise<{ ok: boolean; error?: string } & Partial<ToolBridgeSnapshot>> {
@@ -405,6 +408,15 @@ export class SidecarClient {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify(payload),
+    });
+    return await resp.json();
+  }
+
+  async listMcpTools(
+    name: string
+  ): Promise<{ ok: boolean; server?: string; tools?: Array<{ name: string; description?: string }>; error?: string }> {
+    const resp = await fetch(`${this.baseUrl}/v1/tools/mcp/${encodeURIComponent(name)}/tools`, {
+      method: "POST",
     });
     return await resp.json();
   }
